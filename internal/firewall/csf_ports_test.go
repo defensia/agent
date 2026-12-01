@@ -639,6 +639,113 @@ func TestSafePortLFDDiedRollsBack(t *testing.T) {
 	}
 }
 
+// deadLFDFixture wires the seams the three recovery tests below share: a
+// live lfd before the change, and a csf whose every `csf -r` succeeds but
+// never revives lfd and latches /etc/csf/csf.error the way the real one
+// does. revive says whether `systemctl restart lfd` works. It returns
+// csfDir and a counter of the lfd restarts actually attempted.
+func deadLFDFixture(t *testing.T, revive bool) (string, *int32) {
+	t.Helper()
+	dir := newSafePortFixture(t)
+	hostTmp := t.TempDir()
+	withHostRoot(t, hostTmp)
+	withLFDPollTimeout(t, 100*time.Millisecond)
+
+	procCmdline := filepath.Join(hostTmp, "proc/4242/cmdline")
+	mustWriteFile(t, filepath.Join(hostTmp, "var/run/lfd.pid"), "4242\n")
+	mustWriteFile(t, procCmdline, "lfd - sleeping\x00")
+
+	errPath := filepath.Join(dir, "csf.error")
+	var lfdRestarts int32
+	withRunCmd(t, func(ctx context.Context, d time.Duration, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "-r" {
+			// Exits 0, yet lfd stays down and csf.error is latched: the
+			// state a real csf -r leaves behind here.
+			_ = os.Remove(procCmdline)
+			mustWriteFile(t, errPath, "unresolved error when starting csf\n")
+
+			return []byte("ok\n"), nil
+		}
+		if name == "systemctl" && len(args) == 2 && args[0] == "restart" && args[1] == "lfd" {
+			atomic.AddInt32(&lfdRestarts, 1)
+			if !revive {
+				return []byte("Job for lfd.service failed\n"), errors.New("exit status 1")
+			}
+			mustWriteFile(t, procCmdline, "lfd - sleeping\x00")
+
+			return nil, nil
+		}
+		if name == "iptables" {
+			return []byte("-N LOCALINPUT\n"), nil
+		}
+
+		return nil, errors.New("not stubbed: " + name)
+	})
+
+	return dir, &lfdRestarts
+}
+
+// TestSafePortRollbackRestartsLFDCSFCannotRevive is the regression for the
+// failure that kept the lab/CI integration suite red: csf -r alone never
+// brings lfd back (csf -ra would, and is forbidden), so a rollback that had
+// in fact restored csf.conf byte-for-byte reported rollback_failed and left
+// the daemon dead. Flagged live twice — phase 15 WARN-06, phase 17 WARN-09.
+func TestSafePortRollbackRestartsLFDCSFCannotRevive(t *testing.T) {
+	dir, lfdRestarts := deadLFDFixture(t, true)
+
+	res := SafePortChange(context.Background(), PortChangeRequest{Port: 8111, Direction: "in", Action: "add"}, PortChangeOptions{})
+	if res.Result != "failed" || res.Reason != "lfd_not_running" || !res.RolledBack {
+		t.Fatalf("result = %+v, want failed/lfd_not_running/RolledBack=true", res)
+	}
+	if n := atomic.LoadInt32(lfdRestarts); n != 1 {
+		t.Fatalf("systemctl restart lfd ran %d times, want exactly 1", n)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "csf.error")); !os.IsNotExist(err) {
+		t.Fatalf("the csf.error we created is still present after recovery (stat err=%v)", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "csf.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != baseSafePortConf {
+		t.Fatalf("csf.conf not restored to original bytes:\n%s", got)
+	}
+}
+
+// An lfd that will not come back must stay CRITICAL: the recovery may fix a
+// rollback, never launder a broken one into success.
+func TestSafePortRollbackLFDUnrecoverableStaysCritical(t *testing.T) {
+	_, lfdRestarts := deadLFDFixture(t, false)
+
+	res := SafePortChange(context.Background(), PortChangeRequest{Port: 8112, Direction: "in", Action: "add"}, PortChangeOptions{})
+	if res.Result != "rollback_failed" || res.Reason != "rollback_failed" || res.RolledBack {
+		t.Fatalf("result = %+v, want rollback_failed/rollback_failed/RolledBack=false", res)
+	}
+	if n := atomic.LoadInt32(lfdRestarts); n != 1 {
+		t.Fatalf("systemctl restart lfd ran %d times, want exactly 1", n)
+	}
+}
+
+// A csf.error that predates our write belongs to somebody else: lfd is
+// still restarted, but that file is left exactly as found rather than
+// blind-cleared, which would hide a real unresolved problem.
+func TestSafePortRollbackKeepsPreexistingCSFError(t *testing.T) {
+	dir, lfdRestarts := deadLFDFixture(t, true)
+	const preexisting = "somebody else's unresolved problem\n"
+	mustWriteFile(t, filepath.Join(dir, "csf.error"), preexisting)
+
+	res := SafePortChange(context.Background(), PortChangeRequest{Port: 8113, Direction: "in", Action: "add"}, PortChangeOptions{})
+	if res.Result != "failed" || !res.RolledBack {
+		t.Fatalf("result = %+v, want failed/RolledBack=true", res)
+	}
+	if n := atomic.LoadInt32(lfdRestarts); n != 1 {
+		t.Fatalf("systemctl restart lfd ran %d times, want exactly 1", n)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "csf.error")); err != nil {
+		t.Fatalf("pre-existing csf.error was removed, want it left alone: %v", err)
+	}
+}
+
 func TestSafePortTestingModeSkipsLFDAndChain(t *testing.T) {
 	conf := strings.Replace(baseSafePortConf, `TESTING = "0"`, `TESTING = "1"`, 1)
 	newSafePortFixtureWithConf(t, conf)
