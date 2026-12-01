@@ -113,19 +113,47 @@ func (e *Engine) UpdateBannedIPs(ips []string) error {
 	return e.scheduleReload()
 }
 
-// detectLiteSpeedModSecurity reports whether OpenLiteSpeed has mod_security enabled.
+// detectLiteSpeedModSecurity reports whether the LiteSpeed on this host has
+// ModSecurity inspecting requests.
 //
-// LiteSpeed keeps ModSecurity in its own module tree and enables it with a
+// Two LiteSpeeds, two different answers.
+//
+// **OpenLiteSpeed** keeps ModSecurity in its own module tree and enables it with a
 // `module mod_security { modsecurity on }` block in httpd_config.conf — nothing that
 // apachectl can see. A customer serving from OpenLiteSpeed with ols-modsecurity, OWASP
 // CRS and thousands of 403s in their error log was being told ModSecurity was "not
 // installed", and offered an Apache install command that would have sat in front of no
 // traffic.
 //
-// Detection only. Rule management stays Apache-only: writing an Apache rules file on a
-// LiteSpeed box would be dead weight, and claiming otherwise is worse than reporting
-// nothing.
-func detectLiteSpeedModSecurity() bool {
+// **LiteSpeed Enterprise** is a drop-in Apache replacement: it parses Apache's own
+// httpd.conf, ModSecurity directives included, and applies them itself. Neither the
+// OpenLiteSpeed module file nor its config format exists, so the check above returns
+// false on every Enterprise host — and because Enterprise holds the public ports while
+// the module answers to apachectl, Mismatch() then reports a WAF guarding the wrong
+// door. Measured on `svr.radioenergy.to` (cPanel 11.138, LSWS Enterprise 6.3.8) on
+// 1 Dec 2026: three waf_disabled events in eleven minutes on a host whose ModSecurity
+// was where it belonged. That customer reinstalled the agent three times, rebuilt
+// eight whitelists and toggled blocking on and off eight times chasing it.
+//
+// So on Enterprise, Apache carrying the module IS the answer — Apache's configuration
+// is what LiteSpeed is executing.
+//
+// This leans toward reporting protection, in the one case where the arrangement cannot
+// be read directly: Enterprise can in principle have ModSecurity switched off in its
+// own admin console while Apache still carries the module, and we would miss it. That
+// is the deliberate direction, the same one proxy.go takes — telling a protected
+// customer their WAF is in the wrong place is the error that costs trust. Making it
+// exact needs Enterprise's own config parsed, which needs a licensed Enterprise host
+// to read; until there is one in the lab, this is the honest approximation.
+//
+// Detection only. Rule management stays Apache-only: writing an Apache rules file on an
+// OpenLiteSpeed box would be dead weight, and claiming otherwise is worse than
+// reporting nothing.
+func detectLiteSpeedModSecurity(apacheHasModule bool) bool {
+	if apacheHasModule && isLiteSpeedEnterprise() {
+		return true
+	}
+
 	return liteSpeedModSecurityAt(
 		[]string{
 			"/usr/local/lsws/modules/mod_security.so",
@@ -133,6 +161,35 @@ func detectLiteSpeedModSecurity() bool {
 		},
 		"/usr/local/lsws/conf/httpd_config.conf",
 	)
+}
+
+// isLiteSpeedEnterprise reports whether the LiteSpeed installed here is the
+// Enterprise build rather than OpenLiteSpeed.
+//
+// The two are told apart by their configuration format, which is the distinction
+// that matters: Enterprise stores its own config as XML (httpd_config.xml) and reads
+// Apache's httpd.conf for everything else; OpenLiteSpeed stores plain text
+// (httpd_config.conf) and reads no Apache config at all.
+//
+// The `openlitespeed` binary is checked as a negative guard rather than trusting the
+// XML alone, so a host that somehow carries both files is not read as Enterprise.
+func isLiteSpeedEnterprise() bool {
+	return liteSpeedEnterpriseAt(
+		"/usr/local/lsws/conf/httpd_config.xml",
+		"/usr/local/lsws/bin/openlitespeed",
+	)
+}
+
+// liteSpeedEnterpriseAt is isLiteSpeedEnterprise with its paths injected, so the
+// decision can be tested without a licensed Enterprise install.
+func liteSpeedEnterpriseAt(enterpriseConfig, openLiteSpeedBinary string) bool {
+	if _, err := os.Stat(openLiteSpeedBinary); err == nil {
+		return false
+	}
+
+	_, err := os.Stat(enterpriseConfig)
+
+	return err == nil
 }
 
 // liteSpeedModSecurityAt is detectLiteSpeedModSecurity with its paths injected, so the
@@ -208,7 +265,8 @@ var modSecOnPattern = regexp.MustCompile(`\bmodsecurity\s+on\b`)
 func (e *Engine) IsActive() bool {
 	serving := webserver.OnPublicPorts()
 	if serving != "" {
-		return decideActive(serving, e != nil && e.IsAvailable(), detectNginxModSecurity(), detectLiteSpeedModSecurity())
+		apache := e != nil && e.IsAvailable()
+		return decideActive(serving, apache, detectNginxModSecurity(), detectLiteSpeedModSecurity(apache))
 	}
 
 	// Nothing is serving the public ports — a box mid-provision, or with the
@@ -223,7 +281,7 @@ func (e *Engine) IsActive() bool {
 		return true
 	}
 
-	return detectLiteSpeedModSecurity()
+	return detectLiteSpeedModSecurity(e != nil && e.IsAvailable())
 }
 
 // Mismatch describes a ModSecurity that is loaded and configured correctly but
@@ -246,7 +304,7 @@ func Mismatch(e *Engine) string {
 
 	apache := e != nil && e.IsAvailable()
 	nginx := detectNginxModSecurity()
-	lite := detectLiteSpeedModSecurity()
+	lite := detectLiteSpeedModSecurity(apache)
 
 	// Owning the public ports is not the same as being in the request path.
 	// nginx in front of Apache — what cPanel and Plesk build by default — runs
