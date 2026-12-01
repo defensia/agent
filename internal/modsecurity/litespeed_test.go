@@ -78,3 +78,90 @@ func TestLiteSpeedDetectionIsSafeWhenNothingIsInstalled(t *testing.T) {
 		t.Error("reported ModSecurity on a box with no OpenLiteSpeed at all")
 	}
 }
+
+// A cPanel host running LiteSpeed Enterprise 6.3.8 with ModSecurity in Apache was
+// told three times in eleven minutes that its WAF was guarding the wrong door.
+// Enterprise executes Apache's configuration, so Apache carrying the module is
+// exactly where it belongs — the detector simply had no idea Enterprise existed.
+func TestLiteSpeedEnterpriseIsToldApartFromOpenLiteSpeed(t *testing.T) {
+	cases := []struct {
+		name            string
+		writeEnterprise bool
+		writeOLSBinary  bool
+		want            bool
+	}{
+		{"Enterprise: XML config, no openlitespeed binary", true, false, true},
+		{"OpenLiteSpeed: its binary is present", false, true, false},
+		// The negative guard: a host carrying both is not read as Enterprise,
+		// because the OpenLiteSpeed path can be checked directly and this one cannot.
+		{"both present reads as OpenLiteSpeed", true, true, false},
+		{"neither: no LiteSpeed at all", false, false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			xml := filepath.Join(dir, "httpd_config.xml")
+			bin := filepath.Join(dir, "openlitespeed")
+
+			if tc.writeEnterprise {
+				if err := os.WriteFile(xml, []byte("<httpdConfig/>"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.writeOLSBinary {
+				if err := os.WriteFile(bin, []byte("ELF"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if got := liteSpeedEnterpriseAt(xml, bin); got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The mismatch must stay silent for LiteSpeed Enterprise with ModSecurity in Apache,
+// and must still fire for OpenLiteSpeed without it — the warning is correct there.
+func TestMismatchWordingForLiteSpeed(t *testing.T) {
+	cases := []struct {
+		name    string
+		serving string
+		apache  bool
+		nginx   bool
+		lite    bool
+		want    string
+	}{
+		{
+			// detectLiteSpeedModSecurity reports lite=true on Enterprise when Apache
+			// carries the module, which is what silences this.
+			name:    "Enterprise serving with ModSecurity inherited from Apache",
+			serving: "litespeed",
+			apache:  true,
+			lite:    true,
+			want:    "",
+		},
+		{
+			name:    "LiteSpeed serving and nothing carries the module",
+			serving: "litespeed",
+			apache:  true,
+			lite:    false,
+			want:    "ModSecurity is loaded in Apache, but litespeed serves the public ports",
+		},
+		{
+			name:    "LiteSpeed serving and it carries the module itself",
+			serving: "litespeed",
+			lite:    true,
+			want:    "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := describeMismatch(tc.serving, tc.apache, tc.nginx, tc.lite); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
