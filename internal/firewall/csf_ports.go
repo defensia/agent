@@ -424,6 +424,53 @@ func waitForLFDRunning(ctx context.Context) bool {
 	}
 }
 
+// csfErrorPresent reports whether /etc/csf/csf.error exists. CSF writes
+// that file when a restart fails and then refuses the normal work of every
+// later csf command until it is gone, which is what stops lfd coming back
+// on its own after a failed port change.
+func csfErrorPresent() bool {
+	_, err := os.Stat(csfPath("csf.error"))
+
+	return err == nil
+}
+
+// restoreLFD brings lfd back after the restart on the rejected conf killed
+// it. Only ever called once csf.conf holds the original bytes again and
+// `csf -r` has succeeded, so a dead lfd at that point is the last of our
+// own damage rather than a symptom of a broken config.
+//
+// csf.error is removed only when we are the ones who created it
+// (errBefore false). Deleting it is the recovery CSF's own message
+// documents ("You need to restart csf successfully to remove this warning,
+// or delete /etc/csf/csf.error"), but one that predates our write could be
+// reporting something else entirely and clearing it blind would hide a real
+// problem — the same rule clearCSFErrorIfMatches follows for list ops.
+//
+// The restart is `systemctl restart lfd`, never `csf -ra`: -ra is forbidden
+// here (see the package comment above PortChangeRequest), and lfd is the
+// only thing left needing a restart.
+func restoreLFD(ctx context.Context, errBefore bool) bool {
+	if !errBefore {
+		if err := os.Remove(csfPath("csf.error")); err != nil && !os.IsNotExist(err) {
+			log.Printf("[csf] rollback: could not clear csf.error: %v", err)
+		}
+	}
+
+	if out, err := run(ctx, csfRestartTimeout, "systemctl", "restart", "lfd"); err != nil {
+		log.Printf("[csf] rollback: systemctl restart lfd failed: %v (%s)", err, truncateStr(string(out), 200))
+
+		return false
+	}
+
+	if !waitForLFDRunning(ctx) {
+		return false
+	}
+
+	log.Printf("[csf] rollback: lfd was down after the restore and has been restarted")
+
+	return true
+}
+
 // containsPort reports whether port appears in ports.
 func containsPort(ports []int, port int) bool {
 	for _, p := range ports {
@@ -590,8 +637,12 @@ func safeConfUpdate(ctx context.Context, updates map[string]string, origBytes []
 	// can tell "lfd died because of this restart" from "lfd was never
 	// running in the first place".
 	var lfdBefore *bool
+	csfErrBefore := false
 	if !testingMode && conf["LF_DAEMON"] == "1" {
 		lfdBefore = lfdRunning(ctx)
+		// A csf.error that predates our write is somebody else's unresolved
+		// problem, and only one we create ourselves may be cleared again.
+		csfErrBefore = csfErrorPresent()
 	}
 
 	// 7. Backup BEFORE any write.
@@ -655,7 +706,22 @@ func safeConfUpdate(ctx context.Context, updates map[string]string, origBytes []
 	rbOut, rbErr := restartCSFWithRetry(ctx, bin)
 	afterCSFRestart()
 
-	if rbOK, _ := healthCheckAfterRestart(ctx, rbOut, rbErr, testingMode, lfdBefore); rbOK {
+	rbOK, rbReason := healthCheckAfterRestart(ctx, rbOut, rbErr, testingMode, lfdBefore)
+
+	// The restart that failed on the rejected conf can take lfd down with
+	// it, and `csf -r` alone never brings lfd back (`csf -ra` would, and is
+	// forbidden on every path of this function). By this point csf.conf holds
+	// the original bytes again and csf itself is healthy, so the rollback
+	// genuinely worked and lfd is the last of our own damage: repair it
+	// instead of reporting a rollback that succeeded as rollback_failed and
+	// leaving the daemon dead. Flagged live twice without being fixed —
+	// phase 15 WARN-06 and phase 17 WARN-09 — because only the integration
+	// suite's own cleanup was papering over it.
+	if !rbOK && rbReason == "lfd_not_running" && restoreLFD(ctx, csfErrBefore) {
+		rbOK = true
+	}
+
+	if rbOK {
 		return PortChangeResult{
 			Result:      "failed",
 			Reason:      failReason,
