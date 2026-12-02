@@ -315,3 +315,100 @@ func TestStartupEmergencyPersistedDefensia(t *testing.T) {
 		t.Errorf("expected zero csf runner calls, got %v", *calls)
 	}
 }
+
+// TestManagerWaitBlocksWhileWorkerRuns covers the wiring behind the race
+// that made TestLabBanChaosCSFRestartMidBurst fail intermittently in CI (2
+// of 4 runs on 1 Dec 2026): cancelling Start's context returns at once, so
+// a caller that then tidied up CSF raced the worker and saw one of its
+// removals undone. Wait must block for as long as the worker is alive and
+// return once it has stopped.
+//
+// That the wait also covers a reconcile pass ALREADY in flight is a
+// property of where wg.Done sits (deferred around the whole csf.run call)
+// and is proven end to end by TestLabBanChaosCSFRestartMidBurst against a
+// real csf; reproducing a writing pass here would mean rebuilding the whole
+// CSF environment this package's tests only assemble at csfExecutor level.
+func TestManagerWaitBlocksWhileWorkerRuns(t *testing.T) {
+	now := time.Now()
+	execFakeEnv(t)
+
+	// newCSFExecutor resolves a real csf binary and probes the real
+	// environment; csfRun is stubbed below, so the binary is only ever
+	// resolved, never executed. Without these two seams the worker reports
+	// csf_missing / lfd_not_running and never starts.
+	t.Setenv("DEFENSIA_CSF_BIN", "/bin/sh")
+	prevLFD := lfdRunningFn
+	running := true
+	lfdRunningFn = func(context.Context) *bool { return &running }
+	t.Cleanup(func() { lfdRunningFn = prevLFD })
+
+	prevHasCSF := guardHasCSF
+	guardHasCSF = func() bool { return true }
+	t.Cleanup(func() { guardHasCSF = prevHasCSF })
+
+	withExecRun(t, func(args []string) (string, int) {
+		if len(args) > 0 && args[0] == "-v" {
+			return "csf: v15.00\n", 0
+		}
+
+		return "", 0
+	})
+
+	m := NewBanManager(ManagerOptions{
+		StatePath: t.TempDir() + "/ban_executor.json",
+		Now:       func() time.Time { return now },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	m.Start(ctx)
+
+	// No assertion on Status here: the worker is up, but its first pass has
+	// not necessarily landed yet ("starting"), and that timing is not what
+	// this test is about. A Start that launched nothing would instead show
+	// up below as Wait returning immediately.
+	waited := make(chan struct{})
+	go func() {
+		m.Wait()
+		close(waited)
+	}()
+
+	select {
+	case <-waited:
+		cancel()
+		t.Fatal("Wait returned while the worker was still running")
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	cancel()
+
+	select {
+	case <-waited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Wait did not return after the worker's context was cancelled")
+	}
+}
+
+// Wait is safe to call when Start launched no worker at all (no CSF on the
+// box, or an already-started manager), so callers never have to know
+// whether there is anything to drain.
+func TestManagerWaitWithoutWorkerReturns(t *testing.T) {
+	prev := guardHasCSF
+	guardHasCSF = func() bool { return false }
+	t.Cleanup(func() { guardHasCSF = prev })
+
+	m := NewBanManager(ManagerOptions{StatePath: t.TempDir() + "/ban_executor.json"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.Start(ctx)
+
+	done := make(chan struct{})
+	go func() {
+		m.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait blocked even though Start launched no worker")
+	}
+}

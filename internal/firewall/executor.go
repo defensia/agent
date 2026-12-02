@@ -89,6 +89,11 @@ type BanManager struct {
 	// run yet — surfaced via Status() as a distinct reason from the generic
 	// emergency_off, so the customer knows the undo is queued, not ignored.
 	undoBlockedByEmergency bool
+	// wg tracks the worker goroutine Start launches, so Wait can block until
+	// it has actually returned. Cancelling Start's context only ASKS the
+	// worker to stop: it returns from its select immediately but a reconcile
+	// pass already in flight keeps writing to CSF until it finishes.
+	wg sync.WaitGroup
 }
 
 // NewBanManager constructs a BanManager, loading any persisted executor
@@ -148,7 +153,25 @@ func (m *BanManager) Start(ctx context.Context) {
 	} else {
 		csf.checkVersionOnce(ctx)
 	}
-	go csf.run(ctx)
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		csf.run(ctx)
+	}()
+}
+
+// Wait blocks until the worker goroutine Start launched has returned. It
+// returns immediately when Start never launched one (no CSF, or an already
+// started manager), so it is safe to call unconditionally.
+//
+// Cancelling the context passed to Start is not enough on its own: the
+// worker leaves its select at once, but a reconcile pass already running
+// carries on writing to CSF until it completes. Anything that must observe
+// a settled CSF state after shutting a manager down — a test cleaning up
+// its own bans, most of all — has to wait for that pass, or it races the
+// worker and sees entries reappear after it removed them.
+func (m *BanManager) Wait() {
+	m.wg.Wait()
 }
 
 // degradedChanged persists the breaker's degraded/not-degraded state.
