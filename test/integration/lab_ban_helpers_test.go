@@ -314,10 +314,47 @@ func newManager(t *testing.T, statePath string, mods ...func(*firewall.ManagerOp
 	mgr := firewall.NewBanManager(opts)
 	ctx, cancel := context.WithCancel(context.Background())
 	mgr.Start(ctx)
-	t.Cleanup(cancel)
+	t.Cleanup(func() { stopManager(t, mgr, cancel) })
 
 	return mgr, ev
 }
+
+// stopManager cancels a manager's context and then waits for its worker
+// goroutine to actually return.
+//
+// Cancelling alone used to be the whole cleanup, and it raced every test
+// that tidies up its own bans: cancel() returns at once, cleanupTagged
+// immediately starts removing 300 tempban entries with `csf -tr`, and the
+// worker's in-flight reconcile pass re-applies one of them AFTER its
+// removal. The result was a single survivor out of 300, a different IP
+// every time — TestLabBanChaosCSFRestartMidBurst failing intermittently in
+// CI (2 of 4 runs on 1 Dec 2026) with "cleanupTagged: 1 defensia: entries
+// still present".
+//
+// The wait is bounded: a worker that will not stop is a real bug and must
+// fail the test loudly, not hang the job until the CI timeout.
+func stopManager(t *testing.T, mgr *firewall.BanManager, cancel context.CancelFunc) {
+	t.Helper()
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		mgr.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(stopManagerTimeout):
+		t.Errorf("BanManager worker still running %s after its context was cancelled", stopManagerTimeout)
+	}
+}
+
+// stopManagerTimeout is generous on purpose: a reconcile pass applying a
+// 300-ban burst through a rate-limited `csf -td` is legitimately slow on
+// the CI container, and the burst tests are the ones that need this wait
+// most.
+const stopManagerTimeout = 90 * time.Second
 
 // newManagerStoppable is newManager plus the context's own cancel func,
 // for the rare case where a manager must stop BEFORE the enclosing test
@@ -345,7 +382,7 @@ func newManagerStoppable(t *testing.T, statePath string, mods ...func(*firewall.
 	mgr := firewall.NewBanManager(opts)
 	ctx, cancel := context.WithCancel(context.Background())
 	mgr.Start(ctx)
-	t.Cleanup(cancel)
+	t.Cleanup(func() { stopManager(t, mgr, cancel) })
 
 	return mgr, ev, cancel
 }
