@@ -187,6 +187,126 @@ func (o mailObservation) details(attempts int) map[string]string {
 	return d
 }
 
+// ── Outbound delivery refusals ────────────────────────────────────────
+//
+// Everything above this point reads the INBOUND half of the mail log: who is
+// attacking us, keyed on the attacker's IP, feeding the ban threshold. None of
+// it can see the opposite direction — a receiver refusing mail WE send — and
+// that is the only direct evidence of our own sending reputation.
+//
+// It matters because reputation systems are not all queryable. A DNSBL answers
+// a lookup; Cloudmark CSI, Proofpoint and Microsoft SNDS do not publish a zone
+// at all, so no amount of lookups can see a listing on one. The refusal line
+// the receiver hands back is the observable. Reported live by a customer
+// (4 Dec 2026) whose mail was being refused by an MX fronting several large
+// consumer ISPs while every blocklist we query answered "clean". The shape,
+// with addresses replaced by documentation ranges:
+//
+//	postfix/smtp[12]: A1B2: to=<x@consumer-isp.example>,
+//	  relay=mx-20.eu-west.mailhost.example[198.51.100.20]:25, dsn=4.0.0,
+//	  status=deferred (host mx-20.eu-west.mailhost.example[198.51.100.20]
+//	  said: 451-conn-401: IP [203.0.113.7] is listed on Cloudmark CSI Suspect)
+//
+// These never reach recordAttempt. There is no attacker here: the IP in the
+// message is OURS, the remote host is a legitimate receiver, and banning
+// anything on the strength of one would be exactly backwards.
+var (
+	mailDeliveryStatusPattern = regexp.MustCompile(`status=(deferred|bounced)\b`)
+	mailDeliveryHostPattern   = regexp.MustCompile(`host (\S+?)\[([0-9a-fA-F.:]+)\] said`)
+	mailDeliveryCodePattern   = regexp.MustCompile(`said: (\d{3})`)
+	mailDeliveryDSNPattern    = regexp.MustCompile(`dsn=(\d\.\d\.\d+)`)
+	mailDeliveryRelayPattern  = regexp.MustCompile(`relay=(\S+?)[\[,]`)
+	mailDeliverySaidPattern   = regexp.MustCompile(`said: (.*?)(?: \(in reply to |\)\s*$|$)`)
+)
+
+// mailRefusal is one receiver-side refusal of mail we tried to send.
+type mailRefusal struct {
+	Host   string // receiving host that refused, e.g. mx-20.eu-west.mailhost.example
+	HostIP string // its IP, when the line carried one
+	Code   string // SMTP reply code it answered with, e.g. 451
+	DSN    string // enhanced status code, e.g. 4.0.0
+	Status string // deferred | bounced
+	Said   string // what the receiver actually said, trimmed
+	Rcpt   string // recipient domain we were sending to
+}
+
+// observeMailRefusal matches an outbound delivery failure. Requires both a
+// status= and a "said:" — a deferral with no remote answer (connection timed
+// out, DNS failure) is our own plumbing, not a reputation signal, and would
+// only add noise to a card about how receivers see us.
+func observeMailRefusal(line string) (mailRefusal, bool) {
+	st := mailDeliveryStatusPattern.FindStringSubmatch(line)
+	if st == nil {
+		return mailRefusal{}, false
+	}
+	code := mailDeliveryCodePattern.FindStringSubmatch(line)
+	if code == nil {
+		return mailRefusal{}, false
+	}
+
+	r := mailRefusal{Status: st[1], Code: code[1]}
+	if m := mailDeliveryHostPattern.FindStringSubmatch(line); m != nil {
+		r.Host, r.HostIP = m[1], m[2]
+	} else if m := mailDeliveryRelayPattern.FindStringSubmatch(line); m != nil {
+		r.Host = m[1]
+	}
+	if m := mailDeliveryDSNPattern.FindStringSubmatch(line); m != nil {
+		r.DSN = m[1]
+	}
+	if m := mailDeliverySaidPattern.FindStringSubmatch(line); m != nil {
+		r.Said = strings.TrimRight(strings.TrimSpace(m[1]), ")")
+	}
+	if to := firstSubmatch(line, []*regexp.Regexp{mailRcptPattern}); to != "" {
+		if i := strings.LastIndex(to, "@"); i >= 0 && i+1 < len(to) {
+			r.Rcpt = to[i+1:]
+		}
+	}
+
+	return r, true
+}
+
+// details renders the refusal as the event payload. `said` is capped because
+// it is remote-controlled text that lands in our database.
+func (r mailRefusal) details(occurrences int) map[string]string {
+	d := map[string]string{
+		"direction":   "outbound",
+		"status":      r.Status,
+		"smtp_code":   r.Code,
+		"occurrences": strconv.Itoa(occurrences),
+	}
+	if r.Host != "" {
+		d["receiving_host"] = r.Host
+	}
+	if r.HostIP != "" {
+		d["receiving_ip"] = r.HostIP
+	}
+	if r.DSN != "" {
+		d["dsn"] = r.DSN
+	}
+	if r.Rcpt != "" {
+		d["rcpt_domain"] = r.Rcpt
+	}
+	if r.Said != "" {
+		said := r.Said
+		if len(said) > mailSaidMaxLen {
+			said = said[:mailSaidMaxLen]
+		}
+		d["refusal"] = said
+	}
+
+	return d
+}
+
+// mailSaidMaxLen caps the remote receiver's own text.
+const mailSaidMaxLen = 300
+
+// mailRefusalDedupWindow collapses a flood of identical refusals. A server in
+// reputation trouble retries every queued message against the same MX with the
+// same code, so one event per (host, code) per window — carrying how many were
+// seen — is the whole signal at a fraction of the rows. Grouping by receiving
+// host and reason code over 24h, which is what the signal is for, survives it.
+const mailRefusalDedupWindow = 10 * time.Minute
+
 // MailWatcher tails mail logs and calls onBan when an IP exceeds the threshold.
 type MailWatcher struct {
 	logPath string
@@ -209,6 +329,15 @@ type MailWatcher struct {
 	whitelist   map[string]bool
 	wlNets      []*net.IPNet
 	monitorMode bool
+
+	// refusals tracks outbound delivery refusals per (receiving host, code)
+	// for mailRefusalDedupWindow: first seen, and how many since.
+	refusals map[string]*refusalWindow
+}
+
+type refusalWindow struct {
+	first time.Time
+	count int
 }
 
 // detectMailLogPath returns the mail log path, checking env first, then auto-detecting.
@@ -480,6 +609,15 @@ func observeMailLine(line string) (mailObservation, bool) {
 }
 
 func (w *MailWatcher) processLine(line string) {
+	// Outbound first and returning either way: a refusal line carries an IP in
+	// the receiver's message ("IP [x] is listed on ...") that an inbound
+	// pattern could otherwise match and treat as an attacker — ours.
+	if r, ok := observeMailRefusal(line); ok {
+		w.recordRefusal(r)
+
+		return
+	}
+
 	obs, ok := observeMailLine(line)
 	if !ok {
 		return
@@ -490,6 +628,48 @@ func (w *MailWatcher) processLine(line string) {
 	}
 
 	w.recordAttempt(obs)
+}
+
+// recordRefusal reports one outbound refusal, deduplicated per (receiving
+// host, SMTP code). Never bans, never counts toward the ban threshold, never
+// consults the whitelist: none of those apply to a receiver refusing us.
+func (w *MailWatcher) recordRefusal(r mailRefusal) {
+	if w.onEvent == nil {
+		return
+	}
+
+	now := time.Now()
+	key := r.Host + "|" + r.Code
+
+	// `occurrences` means: refusals of this (host, code) since the last one we
+	// reported, this one included. So a lone refusal after a quiet spell
+	// reports 1, and a retry storm reports the size of the storm.
+	w.mu.Lock()
+	if w.refusals == nil {
+		w.refusals = map[string]*refusalWindow{}
+	}
+	win, seen := w.refusals[key]
+	if !seen {
+		w.refusals[key] = &refusalWindow{first: now, count: 0}
+		w.mu.Unlock()
+		go w.onEvent("", "mail_delivery_refused", "info", r.details(1))
+
+		return
+	}
+
+	win.count++
+	if now.Sub(win.first) <= mailRefusalDedupWindow {
+		w.mu.Unlock()
+
+		return
+	}
+	occurrences := win.count
+	win.first, win.count = now, 0
+	w.mu.Unlock()
+
+	// severity info: this is a reputation reading, not an attack on this box,
+	// and it must not trip an alert rule written for critical events.
+	go w.onEvent("", "mail_delivery_refused", "info", r.details(occurrences))
 }
 
 func (w *MailWatcher) recordAttempt(obs mailObservation) {
