@@ -1,34 +1,41 @@
 package watcher
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
 
-// gwenLine is the real refusal that exposed the gap: every blocklist we query
-// answered "clean" while this receiver was turning the mail away, because the
-// list doing it (Cloudmark CSI) publishes no zone to query.
-const gwenLine = `Dec  4 13:22:01 kaburusvr postfix/smtp[12993]: A1B2C3D4E5: to=<someone@virginmedia.com>, relay=mx-20.eu-west.atmailcloud.com[185.56.87.3]:25, delay=1.4, delays=0.02/0/1.3/0, dsn=4.0.0, status=deferred (host mx-20.eu-west.atmailcloud.com[185.56.87.3] said: 451-conn-401: IP [49.13.202.144] is listed on Cloudmark CSI Suspect (in reply to RCPT TO command))`
+// csiRefusalLine is a real refusal, with every address and hostname replaced
+// by a documentation range (RFC 5737) or a .example name: this repository is
+// public and the original named a customer's server. The SHAPE is what the
+// parser has to survive — the field order, the doubled host, the bracketed
+// address inside the receiver's own message, the trailing "(in reply to ...)".
+//
+// It exposed the gap: every blocklist we query answered "clean" while this
+// receiver was turning the mail away, because the list doing it (Cloudmark
+// CSI) publishes no zone to query.
+const csiRefusalLine = `Dec  4 13:22:01 mail01 postfix/smtp[12993]: A1B2C3D4E5: to=<someone@consumer-isp.example>, relay=mx-20.eu-west.mailhost.example[198.51.100.20]:25, delay=1.4, delays=0.02/0/1.3/0, dsn=4.0.0, status=deferred (host mx-20.eu-west.mailhost.example[198.51.100.20] said: 451-conn-401: IP [203.0.113.7] is listed on Cloudmark CSI Suspect (in reply to RCPT TO command))`
 
 func TestObserveMailRefusalReadsTheRealLine(t *testing.T) {
-	r, ok := observeMailRefusal(gwenLine)
+	r, ok := observeMailRefusal(csiRefusalLine)
 	if !ok {
 		t.Fatal("the refusal that started this was not recognised")
 	}
 
 	for _, c := range []struct{ got, want, field string }{
-		{r.Host, "mx-20.eu-west.atmailcloud.com", "Host"},
-		{r.HostIP, "185.56.87.3", "HostIP"},
+		{r.Host, "mx-20.eu-west.mailhost.example", "Host"},
+		{r.HostIP, "198.51.100.20", "HostIP"},
 		{r.Code, "451", "Code"},
 		{r.DSN, "4.0.0", "DSN"},
 		{r.Status, "deferred", "Status"},
-		{r.Rcpt, "virginmedia.com", "Rcpt"},
+		{r.Rcpt, "consumer-isp.example", "Rcpt"},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s = %q, want %q", c.field, c.got, c.want)
 		}
 	}
-	if want := "451-conn-401: IP [49.13.202.144] is listed on Cloudmark CSI Suspect"; r.Said != want {
+	if want := "451-conn-401: IP [203.0.113.7] is listed on Cloudmark CSI Suspect"; r.Said != want {
 		t.Errorf("Said = %q, want %q", r.Said, want)
 	}
 }
@@ -36,7 +43,7 @@ func TestObserveMailRefusalReadsTheRealLine(t *testing.T) {
 // A refusal must never be read as an attack. The receiver's message contains
 // an IP in brackets — ours — and the inbound patterns are full of brackets.
 func TestRefusalIsNotTreatedAsAnAttacker(t *testing.T) {
-	if _, ok := observeMailLine(gwenLine); ok {
+	if _, ok := observeMailLine(csiRefusalLine); ok {
 		t.Error("an outbound refusal matched an inbound attack pattern")
 	}
 
@@ -54,11 +61,11 @@ func TestRefusalIsNotTreatedAsAnAttacker(t *testing.T) {
 		events <- d
 	}
 
-	w.processLine(gwenLine)
+	w.processLine(csiRefusalLine)
 
 	select {
 	case d := <-events:
-		if d["direction"] != "outbound" || d["receiving_host"] != "mx-20.eu-west.atmailcloud.com" || d["smtp_code"] != "451" {
+		if d["direction"] != "outbound" || d["receiving_host"] != "mx-20.eu-west.mailhost.example" || d["smtp_code"] != "451" {
 			t.Errorf("details = %v", d)
 		}
 		if d["occurrences"] != "1" {
@@ -87,12 +94,12 @@ func TestRefusalIgnoresDeferralsWithNoRemoteAnswer(t *testing.T) {
 
 // A hard rejection is the same signal as a deferral, one step worse.
 func TestRefusalReadsHardBounces(t *testing.T) {
-	line := `Dec  4 13:31:02 h postfix/smtp[1]: BBB: to=<x@aol.com>, relay=mx.aol.com[2.3.4.5]:25, dsn=5.7.1, status=bounced (host mx.aol.com[2.3.4.5] said: 554 5.7.1 Your IP has a poor reputation (in reply to MAIL FROM command))`
+	line := `Dec  4 13:31:02 h postfix/smtp[1]: BBB: to=<x@bigmail.example>, relay=mx.bigmail.example[198.51.100.44]:25, dsn=5.7.1, status=bounced (host mx.bigmail.example[198.51.100.44] said: 554 5.7.1 Your IP has a poor reputation (in reply to MAIL FROM command))`
 	r, ok := observeMailRefusal(line)
 	if !ok {
 		t.Fatal("hard bounce not recognised")
 	}
-	if r.Status != "bounced" || r.Code != "554" || r.Rcpt != "aol.com" {
+	if r.Status != "bounced" || r.Code != "554" || r.Rcpt != "bigmail.example" {
 		t.Errorf("got %+v", r)
 	}
 }
@@ -100,17 +107,30 @@ func TestRefusalReadsHardBounces(t *testing.T) {
 // The dedup window is what keeps a retry storm from becoming thousands of
 // rows, and `occurrences` is what keeps the storm's size from being lost.
 func TestRefusalDedupCountsTheStorm(t *testing.T) {
+	// onEvent is dispatched on its own goroutine, so the slice it appends to
+	// is shared with this one: guarded, or `go test -race` fails the suite.
+	var mu sync.Mutex
 	var counts []string
-	w := &MailWatcher{onEvent: func(ip, typ, sev string, d map[string]string) { counts = append(counts, d["occurrences"]) }}
+	read := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
 
-	w.processLine(gwenLine) // first: reported immediately
+		return append([]string(nil), counts...)
+	}
+	w := &MailWatcher{onEvent: func(ip, typ, sev string, d map[string]string) {
+		mu.Lock()
+		counts = append(counts, d["occurrences"])
+		mu.Unlock()
+	}}
+
+	w.processLine(csiRefusalLine) // first: reported immediately
 	for i := 0; i < 40; i++ {
-		w.processLine(gwenLine) // suppressed, but counted
+		w.processLine(csiRefusalLine) // suppressed, but counted
 	}
 
 	time.Sleep(50 * time.Millisecond) // the emit is a goroutine
-	if len(counts) != 1 || counts[0] != "1" {
-		t.Fatalf("reports = %v, want exactly one report of 1", counts)
+	if got := read(); len(got) != 1 || got[0] != "1" {
+		t.Fatalf("reports = %v, want exactly one report of 1", got)
 	}
 
 	// Age the window out: the next refusal reports everything since.
@@ -120,14 +140,15 @@ func TestRefusalDedupCountsTheStorm(t *testing.T) {
 	}
 	w.mu.Unlock()
 
-	w.processLine(gwenLine)
+	w.processLine(csiRefusalLine)
 	time.Sleep(50 * time.Millisecond)
 
-	if len(counts) != 2 {
-		t.Fatalf("reports = %v, want a second report once the window aged out", counts)
+	got := read()
+	if len(got) != 2 {
+		t.Fatalf("reports = %v, want a second report once the window aged out", got)
 	}
-	if counts[1] != "41" {
-		t.Errorf("occurrences = %q, want 41 (40 suppressed + this one)", counts[1])
+	if got[1] != "41" {
+		t.Errorf("occurrences = %q, want 41 (40 suppressed + this one)", got[1])
 	}
 }
 

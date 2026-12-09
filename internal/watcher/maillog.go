@@ -198,13 +198,14 @@ func (o mailObservation) details(attempts int) map[string]string {
 // a lookup; Cloudmark CSI, Proofpoint and Microsoft SNDS do not publish a zone
 // at all, so no amount of lookups can see a listing on one. The refusal line
 // the receiver hands back is the observable. Reported live by a customer
-// (kaburu.cc, 4 Dec 2026) whose mail was being refused by the MX fronting
-// Virgin Media while every blocklist we query answered "clean":
+// (4 Dec 2026) whose mail was being refused by an MX fronting several large
+// consumer ISPs while every blocklist we query answered "clean". The shape,
+// with addresses replaced by documentation ranges:
 //
-//	postfix/smtp[12]: A1B2: to=<x@virginmedia.com>,
-//	  relay=mx-20.eu-west.atmailcloud.com[1.2.3.4]:25, dsn=4.0.0,
-//	  status=deferred (host mx-20.eu-west.atmailcloud.com[1.2.3.4] said:
-//	  451-conn-401: IP [49.13.202.144] is listed on Cloudmark CSI Suspect)
+//	postfix/smtp[12]: A1B2: to=<x@consumer-isp.example>,
+//	  relay=mx-20.eu-west.mailhost.example[198.51.100.20]:25, dsn=4.0.0,
+//	  status=deferred (host mx-20.eu-west.mailhost.example[198.51.100.20]
+//	  said: 451-conn-401: IP [203.0.113.7] is listed on Cloudmark CSI Suspect)
 //
 // These never reach recordAttempt. There is no attacker here: the IP in the
 // message is OURS, the remote host is a legitimate receiver, and banning
@@ -220,7 +221,7 @@ var (
 
 // mailRefusal is one receiver-side refusal of mail we tried to send.
 type mailRefusal struct {
-	Host   string // receiving host that refused, e.g. mx-20.eu-west.atmailcloud.com
+	Host   string // receiving host that refused, e.g. mx-20.eu-west.mailhost.example
 	HostIP string // its IP, when the line carried one
 	Code   string // SMTP reply code it answered with, e.g. 451
 	DSN    string // enhanced status code, e.g. 4.0.0
