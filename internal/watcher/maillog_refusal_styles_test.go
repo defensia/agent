@@ -135,3 +135,67 @@ func TestRefusalReasonKeyIgnoresVolatileTokens(t *testing.T) {
 		t.Errorf("two different policies collapsed to one key: %q", c.reasonKey())
 	}
 }
+
+// The real shape of the refusal that produced a wrong diagnosis: a FORWARDED
+// message, whose envelope SRS had rewritten, bounced by Gmail. Read as if we
+// had composed it, "SPF ... did not pass" looks like a broken SPF record; read
+// with orig_to present it is plainly a forward being blamed for someone else's
+// message. The customer had to go and disprove the diagnosis, which is the
+// cost of an event that cannot tell those two cases apart.
+const forwardedRefusalLine = `Dec 10 00:22:31 mail01 postfix/smtp[12993]: 4F2A9C1B8E77: to=<someone@gmail.com>, orig_to=<SRS0=abcd=7N=gmail.com=someone@relay.example>, relay=gmail-smtp-in.l.example[198.51.100.27]:25, delay=2.1, dsn=5.7.26, status=bounced (host gmail-smtp-in.l.example[198.51.100.27] said: 550-5.7.26 Your email has been blocked because the sender is unauthenticated. 550-5.7.26 SPF [] with ip: [203.0.113.7] = did not pass (in reply to end of DATA))`
+
+func TestRefusalCapturesQueueIdAndForwarding(t *testing.T) {
+	r, ok := observeMailRefusal(forwardedRefusalLine)
+	if !ok {
+		t.Fatal("forwarded refusal not recognised")
+	}
+
+	d := r.details(1)
+
+	if d["queue_id"] != "4F2A9C1B8E77" {
+		t.Errorf("queue_id = %q, want the Postfix queue id — without it the operator cannot find this message", d["queue_id"])
+	}
+	if d["forwarded"] != "true" {
+		t.Errorf("forwarded = %q, want true: orig_to is present", d["forwarded"])
+	}
+	if d["srs"] != "true" {
+		t.Errorf("srs = %q, want true: the forwarded address carries an SRS rewrite", d["srs"])
+	}
+	if d["orig_to_domain"] != "relay.example" {
+		t.Errorf("orig_to_domain = %q, want the domain only", d["orig_to_domain"])
+	}
+}
+
+// We store the domain and never the mailbox: the queue id is what makes the
+// message findable, and the operator already has the local part in their own
+// log. Keeping recipient addresses here would add customer data for nothing.
+func TestRefusalNeverStoresTheForwardedMailbox(t *testing.T) {
+	d, _ := observeMailRefusal(forwardedRefusalLine)
+	payload := d.details(1)
+
+	for k, v := range payload {
+		if contains(v, "SRS0=abcd") || contains(v, "=someone@relay.example") {
+			t.Errorf("details[%q] leaks the forwarded mailbox: %q", k, v)
+		}
+	}
+	if payload["orig_to_domain"] == "" {
+		t.Error("the domain should still be there — it is the part that is useful and not personal")
+	}
+}
+
+// A message we sent ourselves has no orig_to, and must not be labelled a
+// forward.
+func TestRefusalDoesNotInventForwarding(t *testing.T) {
+	r, ok := observeMailRefusal(styleLine("mx.recv.example", "bounced", receiverStyles[3].answer))
+	if !ok {
+		t.Fatal("not recognised")
+	}
+
+	d := r.details(1)
+	if _, ok := d["forwarded"]; ok {
+		t.Error("a message with no orig_to was labelled forwarded")
+	}
+	if d["queue_id"] != "A1B2C3" {
+		t.Errorf("queue_id = %q, want A1B2C3 from the fixture", d["queue_id"])
+	}
+}

@@ -217,17 +217,43 @@ var (
 	mailDeliveryDSNPattern    = regexp.MustCompile(`dsn=(\d\.\d\.\d+)`)
 	mailDeliveryRelayPattern  = regexp.MustCompile(`relay=(\S+?)[\[,]`)
 	mailDeliverySaidPattern   = regexp.MustCompile(`said: (.*?)(?: \(in reply to |\)\s*$|$)`)
+
+	// The queue id sits immediately after the program tag and is what makes a
+	// refusal traceable: without it the event says a receiver refused
+	// something and the operator cannot find WHICH something in their own log.
+	// A customer asked for exactly this — "give me the queue ID or the
+	// Message-ID and that settles it in one lookup" — and we had been throwing
+	// it away. NOQUEUE is excluded on purpose: it marks a rejection of INBOUND
+	// mail, which never reaches this path.
+	mailQueueIDPattern = regexp.MustCompile(`postfix/[a-z]+\[\d+\]: ([0-9A-Za-z]{6,24}):`)
+
+	// orig_to appears when the message was aliased or forwarded rather than
+	// sent by us. That distinction matters more than it looks: a refusal on a
+	// forward is the forwarder being blamed for someone else's message, and
+	// reading one as if we had sent it produces a confidently wrong diagnosis
+	// — which is exactly what happened on 10 Dec 2026, when "SPF did not pass"
+	// on a forwarded bounce was read as a broken SPF record and the customer
+	// had to disprove it.
+	mailOrigToPattern = regexp.MustCompile(`orig_to=<([^>]*)>`)
+
+	// SRS rewrites the envelope sender when forwarding so the forward still
+	// passes SPF at the next hop. Its presence is the tell that this is a
+	// forward with a rewritten envelope, and it is not personal data.
+	mailSRSPattern = regexp.MustCompile(`(?i)\bSRS[01]=`)
 )
 
 // mailRefusal is one receiver-side refusal of mail we tried to send.
 type mailRefusal struct {
-	Host   string // receiving host that refused, e.g. mx-20.eu-west.mailhost.example
-	HostIP string // its IP, when the line carried one
-	Code   string // SMTP reply code it answered with, e.g. 451
-	DSN    string // enhanced status code, e.g. 4.0.0
-	Status string // deferred | bounced
-	Said   string // what the receiver actually said, trimmed
-	Rcpt   string // recipient domain we were sending to
+	Host    string // receiving host that refused, e.g. mx-20.eu-west.mailhost.example
+	HostIP  string // its IP, when the line carried one
+	Code    string // SMTP reply code it answered with, e.g. 451
+	DSN     string // enhanced status code, e.g. 4.0.0
+	Status  string // deferred | bounced
+	Said    string // what the receiver actually said, trimmed
+	Rcpt    string // recipient domain we were sending to
+	QueueID string // Postfix queue id, so the operator can find THIS message
+	OrigDom string // domain of orig_to when the message was forwarded, never the mailbox
+	SRS     bool   // the forwarded address carries an SRS envelope rewrite
 }
 
 // observeMailRefusal matches an outbound delivery failure. Requires both a
@@ -262,6 +288,21 @@ func observeMailRefusal(line string) (mailRefusal, bool) {
 		}
 	}
 
+	if m := mailQueueIDPattern.FindStringSubmatch(line); m != nil && m[1] != "NOQUEUE" {
+		r.QueueID = m[1]
+	}
+
+	// Only the DOMAIN of the forwarded address, never the mailbox. The queue id
+	// above is what lets the operator look the message up in their own log, and
+	// they already have the local part there — so storing it here would add a
+	// customer's recipient addresses to our database and buy nothing.
+	if m := mailOrigToPattern.FindStringSubmatch(line); m != nil {
+		r.SRS = mailSRSPattern.MatchString(m[1])
+		if i := strings.LastIndex(m[1], "@"); i >= 0 && i+1 < len(m[1]) {
+			r.OrigDom = m[1][i+1:]
+		}
+	}
+
 	return r, true
 }
 
@@ -285,6 +326,18 @@ func (r mailRefusal) details(occurrences int) map[string]string {
 	}
 	if r.Rcpt != "" {
 		d["rcpt_domain"] = r.Rcpt
+	}
+	if r.QueueID != "" {
+		d["queue_id"] = r.QueueID
+	}
+	if r.OrigDom != "" {
+		// Says "this was a forward, not something we composed", which changes
+		// how the refusal should be read.
+		d["forwarded"] = "true"
+		d["orig_to_domain"] = r.OrigDom
+	}
+	if r.SRS {
+		d["srs"] = "true"
 	}
 	if r.Said != "" {
 		said := r.Said

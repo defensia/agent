@@ -207,20 +207,29 @@ func TestOneSMTPAuthFailureCountsOnceWhenPostfixNamesTheAccount(t *testing.T) {
 // Pairing is per-IP, so one account attacked from two hosts is two attempts
 // however each log line happens to spell it.
 //
+// The mailbox and domain here are placeholders and must stay that way. This
+// file carried a real customer's mailbox and two real IPs in the tip of a
+// PUBLIC repository until 10 Dec 2026 — the commit that last touched it is
+// called "remove a customer and the production host from a public repo" and
+// missed this one, and the leak guard could not catch it because its pattern
+// list names known customers and this domain was not among them. What the
+// test needs is the SHAPE: the same account spelled qualified in one line and
+// bare in the other. No real address is required to express that.
+//
 // The MSP saw this shape and asked whether the bare spelling meant we had cut
-// the domain off: john.magill.uk from one IP, john.magill.uk@rainbowvapes.co.uk
+// the domain off: a.user.uk from one IP, a.user.uk@tenant-one.example
 // from another, a second apart. Neither value is trimmed — each is what its own
 // log line carried — and the two must never collapse into one attempt.
 func TestSameAccountFromTwoIPsIsTwoAttempts(t *testing.T) {
 	w := testWatcher(func(ip, reason, sev string, d map[string]string) {})
 
-	w.processLine(`Nov  5 06:33:09 mail postfix/smtpd[2460]: warning: unknown[72.205.174.51]: SASL PLAIN authentication failed: (reason unavailable), sasl_username=john.magill.uk@rainbowvapes.co.uk`)
-	w.processLine(`Nov  5 06:33:23 mail postfix/smtpd[2461]: warning: unknown[203.128.10.90]: SASL PLAIN authentication failed: (reason unavailable), sasl_username=john.magill.uk`)
+	w.processLine(`Nov  5 06:33:09 mail postfix/smtpd[2460]: warning: unknown[203.0.113.41]: SASL PLAIN authentication failed: (reason unavailable), sasl_username=a.user.uk@tenant-one.example`)
+	w.processLine(`Nov  5 06:33:23 mail postfix/smtpd[2461]: warning: unknown[198.51.100.90]: SASL PLAIN authentication failed: (reason unavailable), sasl_username=a.user.uk`)
 
-	if n := len(w.attempts["72.205.174.51"]); n != 1 {
+	if n := len(w.attempts["203.0.113.41"]); n != 1 {
 		t.Errorf("qualified-spelling IP attempts = %d, want 1", n)
 	}
-	if n := len(w.attempts["203.128.10.90"]); n != 1 {
+	if n := len(w.attempts["198.51.100.90"]); n != 1 {
 		t.Errorf("bare-spelling IP attempts = %d, want 1", n)
 	}
 }
@@ -229,14 +238,14 @@ func TestSameAccountFromTwoIPsIsTwoAttempts(t *testing.T) {
 // MSP hosts eleven mail domains, so if we were cutting at the "@" the value
 // would silently merge distinct mailboxes.
 func TestBareSaslUsernameIsNotATrimmedDomain(t *testing.T) {
-	qualified := `Nov  5 06:33:09 mail postfix/smtpd[2460]: warning: unknown[203.0.113.5]: SASL PLAIN authentication failed: (reason unavailable), sasl_username=john.magill.uk@rainbowvapes.co.uk`
-	bare := `Nov  5 06:33:23 mail postfix/smtpd[2461]: warning: unknown[203.0.113.5]: SASL PLAIN authentication failed: (reason unavailable), sasl_username=john.magill.uk`
+	qualified := `Nov  5 06:33:09 mail postfix/smtpd[2460]: warning: unknown[203.0.113.5]: SASL PLAIN authentication failed: (reason unavailable), sasl_username=a.user.uk@tenant-one.example`
+	bare := `Nov  5 06:33:23 mail postfix/smtpd[2461]: warning: unknown[203.0.113.5]: SASL PLAIN authentication failed: (reason unavailable), sasl_username=a.user.uk`
 
 	obs, ok := observeMailLine(qualified)
 	if !ok {
 		t.Fatal("qualified line not detected")
 	}
-	if obs.User != "john.magill.uk@rainbowvapes.co.uk" {
+	if obs.User != "a.user.uk@tenant-one.example" {
 		t.Errorf("target_user = %q, want the domain kept intact", obs.User)
 	}
 
@@ -244,7 +253,7 @@ func TestBareSaslUsernameIsNotATrimmedDomain(t *testing.T) {
 	if !ok {
 		t.Fatal("bare line not detected")
 	}
-	if obs.User != "john.magill.uk" {
+	if obs.User != "a.user.uk" {
 		t.Errorf("target_user = %q, want the line's own value verbatim", obs.User)
 	}
 }
