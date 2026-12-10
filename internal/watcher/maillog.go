@@ -302,10 +302,54 @@ const mailSaidMaxLen = 300
 
 // mailRefusalDedupWindow collapses a flood of identical refusals. A server in
 // reputation trouble retries every queued message against the same MX with the
-// same code, so one event per (host, code) per window — carrying how many were
-// seen — is the whole signal at a fraction of the rows. Grouping by receiving
-// host and reason code over 24h, which is what the signal is for, survives it.
+// same code, so one event per refusal per window — carrying how many were seen
+// — is the whole signal at a fraction of the rows.
 const mailRefusalDedupWindow = 10 * time.Minute
+
+// mailRefusalMaxKeys bounds the dedup table. The key includes the receiver's
+// own words, so a receiver that embeds something we fail to strip (a message
+// id in a shape not covered below) would otherwise add an entry per message
+// and grow without limit in a long-running agent. At the cap we drop expired
+// entries first and, failing that, start the table over: losing dedup for a
+// window is acceptable, leaking memory on a customer's server is not.
+const mailRefusalMaxKeys = 512
+
+// mailReasonKeyMaxLen caps the reason inside the dedup key.
+const mailReasonKeyMaxLen = 80
+
+// Tokens that vary between two instances of the SAME refusal and therefore
+// must not enter the dedup key: the sender IP a receiver quotes back, queue
+// and message ids, counters. Short digit runs are deliberately kept — a
+// receiver family that distinguishes its policies as "Policy-DT54" and
+// "Policy-DT57" differs only in those two digits, and collapsing them would
+// recreate the bug this key exists to fix.
+var (
+	mailKeyIP        = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
+	mailKeyLongHex   = regexp.MustCompile(`\b[0-9A-Fa-f]{8,}\b`)
+	mailKeyLongDigit = regexp.MustCompile(`\d{4,}`)
+	mailKeySpace     = regexp.MustCompile(`\s+`)
+)
+
+// reasonKey reduces the receiver's words to a stable identity for one refusal.
+//
+// Without it the dedup key was (host, SMTP code) alone, and that silently
+// swallowed distinct problems: a receiver family answering 550 for a content
+// policy, 550 for a different policy and 550 for an SPF failure produced ONE
+// event and hid the other two — including the SPF one, which is the only one
+// of the three the sender can actually fix. Measured against real refusal
+// lines from a customer's log: 3 distinct reasons in, 1 reported.
+func (r mailRefusal) reasonKey() string {
+	s := strings.ToLower(r.Said)
+	s = mailKeyIP.ReplaceAllString(s, " ")
+	s = mailKeyLongHex.ReplaceAllString(s, " ")
+	s = mailKeyLongDigit.ReplaceAllString(s, " ")
+	s = strings.TrimSpace(mailKeySpace.ReplaceAllString(s, " "))
+	if len(s) > mailReasonKeyMaxLen {
+		s = s[:mailReasonKeyMaxLen]
+	}
+
+	return s
+}
 
 // MailWatcher tails mail logs and calls onBan when an IP exceeds the threshold.
 type MailWatcher struct {
@@ -639,7 +683,7 @@ func (w *MailWatcher) recordRefusal(r mailRefusal) {
 	}
 
 	now := time.Now()
-	key := r.Host + "|" + r.Code
+	key := r.Host + "|" + r.Code + "|" + r.reasonKey()
 
 	// `occurrences` means: refusals of this (host, code) since the last one we
 	// reported, this one included. So a lone refusal after a quiet spell
@@ -648,6 +692,7 @@ func (w *MailWatcher) recordRefusal(r mailRefusal) {
 	if w.refusals == nil {
 		w.refusals = map[string]*refusalWindow{}
 	}
+	w.pruneRefusalsLocked(now)
 	win, seen := w.refusals[key]
 	if !seen {
 		w.refusals[key] = &refusalWindow{first: now, count: 0}
@@ -670,6 +715,26 @@ func (w *MailWatcher) recordRefusal(r mailRefusal) {
 	// severity info: this is a reputation reading, not an attack on this box,
 	// and it must not trip an alert rule written for critical events.
 	go w.onEvent("", "mail_delivery_refused", "info", r.details(occurrences))
+}
+
+// pruneRefusalsLocked keeps the dedup table under mailRefusalMaxKeys. Expired
+// windows go first; if that is not enough the table is emptied, which costs one
+// window of deduplication and bounds memory for good. Caller holds w.mu.
+func (w *MailWatcher) pruneRefusalsLocked(now time.Time) {
+	if len(w.refusals) < mailRefusalMaxKeys {
+		return
+	}
+
+	for k, win := range w.refusals {
+		if now.Sub(win.first) > mailRefusalDedupWindow {
+			delete(w.refusals, k)
+		}
+	}
+
+	if len(w.refusals) >= mailRefusalMaxKeys {
+		log.Printf("[mailwatcher] refusal dedup table full (%d keys), starting over", len(w.refusals))
+		w.refusals = map[string]*refusalWindow{}
+	}
 }
 
 func (w *MailWatcher) recordAttempt(obs mailObservation) {
