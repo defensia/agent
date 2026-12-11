@@ -60,7 +60,7 @@ jobs:
           # Format is one "label|extended-regex" per line; the regex half may
           # itself contain "|" alternations, which is why only the FIRST field
           # is the label.
-          BLOB='Y3VzdG9tZXIgb3IgcGlsb3QgbmFtZXx6ZW53ZWJ8dGFzc298a2FidXJ1fGRpZ2lcLmhvc3Rpbmd8bGV2ZXJhZ2VjeWJlcgptYWludGFpbmVyIHVzZXJuYW1lfHJpY2FyZG1hcnRpY2FycmlsbG98cmlja3ltY3Bvd2VyCmxvY2FsIGhvbWUgcGF0aHwvVXNlcnMvW2Etel0KcHJvZHVjdGlvbiBob3N0fDE4NVwuN1wuODFcLjEwNwo='
+          BLOB='Y3VzdG9tZXIgb3IgcGlsb3QgbmFtZXx6ZW53ZWJ8dGFzc298a2FidXJ1fGRpZ2lcLmhvc3Rpbmd8bGV2ZXJhZ2VjeWJlcnxyYWluYm93dmFwZXN8dGhlY2hpcHB5dmFufGthYnVydXN2cnxkb2dmcmVkfG1hZ2lsbHxkbS1waFwuY29tCm1haW50YWluZXIgdXNlcm5hbWV8cmljYXJkbWFydGljYXJyaWxsb3xyaWNreW1jcG93ZXIKbG9jYWwgaG9tZSBwYXRofC9Vc2Vycy9bYS16XQpwcm9kdWN0aW9uIGhvc3R8MTg1XC43XC44MVwuMTA3Cg=='
           PATTERNS="$(printf '%s' "$BLOB" | base64 -d)"
           if [ -z "$PATTERNS" ]; then
             echo "::error::forbidden pattern list failed to decode — failing closed"
