@@ -37,7 +37,7 @@ import (
 	"github.com/defensia/agent/internal/ws"
 )
 
-var version = "1.4.120"
+var version = "1.4.121"
 
 // Global malware scanner state (initialized in runAgent, used in syncAndApply + runMalwareScan)
 var malwareScanRunning atomic.Bool
