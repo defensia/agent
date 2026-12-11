@@ -2,7 +2,13 @@ apiVersion: v2
 name: defensia-agent
 description: Defensia security agent — SSH protection, WAF, bot detection, CVE scanning, and K8s-native monitoring
 type: application
-version: 0.7.1
+# Placeholder, not the published version. The release workflow passes the
+# released agent version to `helm package --version`, so the chart on
+# ghcr.io is versioned in lockstep with the agent and advances on every
+# release. This value exists so `helm lint`/`template`/`package` work in a
+# checkout, and is deliberately a prerelease: it sorts below every real
+# release, so a chart packaged by hand can never outrank one.
+version: 0.0.0-dev
 appVersion: "1.4.79"
 home: https://defensia.cloud
 sources:
