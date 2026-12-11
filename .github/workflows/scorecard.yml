@@ -5,6 +5,11 @@ on:
     - cron: '0 6 * * 1'  # Weekly Monday 6am UTC
   push:
     branches: [main]
+  # So a broken run can be retried without inventing a commit on main. This
+  # workflow failed on every push for three weeks and the only way to exercise
+  # it was to push again, which is a poor way to test a thing that emails you
+  # when it fails.
+  workflow_dispatch:
 
 permissions: read-all
 
@@ -21,8 +26,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # v2.4.0 pulls the action's own container from a Google registry whose
+      # project has had billing disabled, so every run since at least 28 Nov
+      # died on "This API method requires billing to be enabled" before
+      # analysing anything. Nothing on our side was wrong. v2.4.1 moved that
+      # container to ghcr.io, which is the actual fix; Dependabot had been
+      # offering it as #1 since March and nobody looked.
       - name: Run Scorecard
-        uses: ossf/scorecard-action@v2.4.0
+        uses: ossf/scorecard-action@v2.4.3
         with:
           results_file: results.sarif
           results_format: sarif
