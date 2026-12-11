@@ -49,7 +49,7 @@ func TestRefusalReadsEveryReceiverStyle(t *testing.T) {
 			t.Errorf("%s: code/status = %s/%s, want %s/%s", c.name, r.Code, r.Status, c.wantCode, c.wantStatus)
 		}
 		// Postfix's trailer is not the receiver's words.
-		if got := r.details(1)["refusal"]; len(got) == 0 || contains(got, "in reply to") {
+		if got := r.details(1, 1, false)["refusal"]; len(got) == 0 || contains(got, "in reply to") {
 			t.Errorf("%s: stored reason = %q, want the receiver's words without Postfix's trailer", c.name, got)
 		}
 	}
@@ -150,7 +150,7 @@ func TestRefusalCapturesQueueIdAndForwarding(t *testing.T) {
 		t.Fatal("forwarded refusal not recognised")
 	}
 
-	d := r.details(1)
+	d := r.details(1, 1, false)
 
 	if d["queue_id"] != "4F2A9C1B8E77" {
 		t.Errorf("queue_id = %q, want the Postfix queue id — without it the operator cannot find this message", d["queue_id"])
@@ -171,7 +171,7 @@ func TestRefusalCapturesQueueIdAndForwarding(t *testing.T) {
 // log. Keeping recipient addresses here would add customer data for nothing.
 func TestRefusalNeverStoresTheForwardedMailbox(t *testing.T) {
 	d, _ := observeMailRefusal(forwardedRefusalLine)
-	payload := d.details(1)
+	payload := d.details(1, 1, false)
 
 	for k, v := range payload {
 		if contains(v, "SRS0=abcd") || contains(v, "=someone@relay.example") {
@@ -191,7 +191,7 @@ func TestRefusalDoesNotInventForwarding(t *testing.T) {
 		t.Fatal("not recognised")
 	}
 
-	d := r.details(1)
+	d := r.details(1, 1, false)
 	if _, ok := d["forwarded"]; ok {
 		t.Error("a message with no orig_to was labelled forwarded")
 	}
@@ -213,7 +213,7 @@ func TestRefusalFlagsASRSBounceNotJustAForward(t *testing.T) {
 		t.Fatal("DSN to an SRS return path not recognised")
 	}
 
-	d := r.details(1)
+	d := r.details(1, 1, false)
 
 	if d["srs"] != "true" {
 		t.Error("srs not set: an SRS address in to= means this is a bounce heading back up a forward chain")
@@ -232,7 +232,7 @@ func TestRefusalFlagsASRSBounceNotJustAForward(t *testing.T) {
 // And the forward itself keeps saying forwarded, with the side named.
 func TestRefusalDistinguishesTheForwardFromItsBounce(t *testing.T) {
 	r, _ := observeMailRefusal(forwardedRefusalLine)
-	d := r.details(1)
+	d := r.details(1, 1, false)
 
 	if d["forwarded"] != "true" || d["srs"] != "true" || d["srs_side"] != "orig_to" {
 		t.Errorf("forward: forwarded=%q srs=%q srs_side=%q, want true/true/orig_to", d["forwarded"], d["srs"], d["srs_side"])
@@ -244,7 +244,7 @@ func TestRefusalDistinguishesTheForwardFromItsBounce(t *testing.T) {
 func TestRefusalNeverStoresAnSRSAddress(t *testing.T) {
 	for _, line := range []string{dsnToSRSReturnPathLine, forwardedRefusalLine} {
 		r, _ := observeMailRefusal(line)
-		for k, v := range r.details(1) {
+		for k, v := range r.details(1, 1, false) {
 			if contains(v, "SRS0=") {
 				t.Errorf("details[%q] leaks an SRS address: %q", k, v)
 			}
