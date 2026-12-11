@@ -199,3 +199,55 @@ func TestRefusalDoesNotInventForwarding(t *testing.T) {
 		t.Errorf("queue_id = %q, want A1B2C3 from the fixture", d["queue_id"])
 	}
 }
+
+// A DSN travelling back up a forward chain: the SRS address is the RECIPIENT,
+// there is no orig_to, and looking only at orig_to missed it — the bounce was
+// reported as ordinary mail of ours. This is the exact question the customer
+// who found the original misreading asked next, and the answer was no until
+// this test existed.
+const dsnToSRSReturnPathLine = `Dec 10 00:22:31 mail01 postfix/smtp[999]: E9692104CDF: to=<SRS0=abcd=7N=gmail.com=someone@relay.example>, relay=gmail-smtp-in.l.example[198.51.100.27]:25, dsn=5.7.26, status=bounced (host gmail-smtp-in.l.example[198.51.100.27] said: 550-5.7.26 SPF [] with ip: [203.0.113.7] = did not pass)`
+
+func TestRefusalFlagsASRSBounceNotJustAForward(t *testing.T) {
+	r, ok := observeMailRefusal(dsnToSRSReturnPathLine)
+	if !ok {
+		t.Fatal("DSN to an SRS return path not recognised")
+	}
+
+	d := r.details(1)
+
+	if d["srs"] != "true" {
+		t.Error("srs not set: an SRS address in to= means this is a bounce heading back up a forward chain")
+	}
+	if d["srs_side"] != "recipient" {
+		t.Errorf("srs_side = %q, want recipient — the bounce and the forward need different actions", d["srs_side"])
+	}
+	if d["forwarded"] == "true" {
+		t.Error("forwarded must stay false here: this message is a DSN about a forward, not a forward")
+	}
+	if d["queue_id"] != "E9692104CDF" {
+		t.Errorf("queue_id = %q, want the id so the operator can find the bounce", d["queue_id"])
+	}
+}
+
+// And the forward itself keeps saying forwarded, with the side named.
+func TestRefusalDistinguishesTheForwardFromItsBounce(t *testing.T) {
+	r, _ := observeMailRefusal(forwardedRefusalLine)
+	d := r.details(1)
+
+	if d["forwarded"] != "true" || d["srs"] != "true" || d["srs_side"] != "orig_to" {
+		t.Errorf("forward: forwarded=%q srs=%q srs_side=%q, want true/true/orig_to", d["forwarded"], d["srs"], d["srs_side"])
+	}
+}
+
+// The SRS address encodes the original sender, so it is somebody's mailbox and
+// must never reach the payload on either side.
+func TestRefusalNeverStoresAnSRSAddress(t *testing.T) {
+	for _, line := range []string{dsnToSRSReturnPathLine, forwardedRefusalLine} {
+		r, _ := observeMailRefusal(line)
+		for k, v := range r.details(1) {
+			if contains(v, "SRS0=") {
+				t.Errorf("details[%q] leaks an SRS address: %q", k, v)
+			}
+		}
+	}
+}

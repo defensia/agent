@@ -244,16 +244,18 @@ var (
 
 // mailRefusal is one receiver-side refusal of mail we tried to send.
 type mailRefusal struct {
-	Host    string // receiving host that refused, e.g. mx-20.eu-west.mailhost.example
-	HostIP  string // its IP, when the line carried one
-	Code    string // SMTP reply code it answered with, e.g. 451
-	DSN     string // enhanced status code, e.g. 4.0.0
-	Status  string // deferred | bounced
-	Said    string // what the receiver actually said, trimmed
-	Rcpt    string // recipient domain we were sending to
-	QueueID string // Postfix queue id, so the operator can find THIS message
-	OrigDom string // domain of orig_to when the message was forwarded, never the mailbox
-	SRS     bool   // the forwarded address carries an SRS envelope rewrite
+	Host      string // receiving host that refused, e.g. mx-20.eu-west.mailhost.example
+	HostIP    string // its IP, when the line carried one
+	Code      string // SMTP reply code it answered with, e.g. 451
+	DSN       string // enhanced status code, e.g. 4.0.0
+	Status    string // deferred | bounced
+	Said      string // what the receiver actually said, trimmed
+	Rcpt      string // recipient domain we were sending to
+	QueueID   string // Postfix queue id, so the operator can find THIS message
+	OrigDom   string // domain of orig_to when the message was forwarded, never the mailbox
+	Forwarded bool   // orig_to was present: this message was aliased or forwarded by us
+	SRS       bool   // an SRS-rewritten address is involved on one side or the other
+	SRSSide   string // orig_to (a forward) | recipient (a DSN back up a forward chain)
 }
 
 // observeMailRefusal matches an outbound delivery failure. Requires both a
@@ -297,9 +299,27 @@ func observeMailRefusal(line string) (mailRefusal, bool) {
 	// they already have the local part there — so storing it here would add a
 	// customer's recipient addresses to our database and buy nothing.
 	if m := mailOrigToPattern.FindStringSubmatch(line); m != nil {
-		r.SRS = mailSRSPattern.MatchString(m[1])
+		r.Forwarded = true
+		if mailSRSPattern.MatchString(m[1]) {
+			r.SRS, r.SRSSide = true, "orig_to"
+		}
 		if i := strings.LastIndex(m[1], "@"); i >= 0 && i+1 < len(m[1]) {
 			r.OrigDom = m[1][i+1:]
+		}
+	}
+
+	// An SRS address in `to=` rather than `orig_to=` means we are delivering TO
+	// a forwarder's return path — so this line is a DSN travelling back up a
+	// forward chain, not a forward itself. It carries no orig_to, so looking
+	// only there missed the bounce entirely and reported it as ordinary mail of
+	// ours. The customer who found the original misreading asked precisely this:
+	// "does forwarded=true arrive for a DSN whose parent was a forward, i.e.
+	// the bounce itself, not just the forward?" It did not. Now the SRS flag
+	// covers both sides and srs_side says which, because the bounce and the
+	// forward need different actions.
+	if !r.SRS {
+		if m := mailRcptPattern.FindStringSubmatch(line); m != nil && mailSRSPattern.MatchString(m[1]) {
+			r.SRS, r.SRSSide = true, "recipient"
 		}
 	}
 
@@ -330,14 +350,19 @@ func (r mailRefusal) details(occurrences int) map[string]string {
 	if r.QueueID != "" {
 		d["queue_id"] = r.QueueID
 	}
-	if r.OrigDom != "" {
+	if r.Forwarded {
 		// Says "this was a forward, not something we composed", which changes
 		// how the refusal should be read.
 		d["forwarded"] = "true"
+	}
+	if r.OrigDom != "" {
 		d["orig_to_domain"] = r.OrigDom
 	}
 	if r.SRS {
 		d["srs"] = "true"
+		// Never the SRS address itself: it encodes the original sender, so it
+		// is somebody's mailbox wearing a different hat.
+		d["srs_side"] = r.SRSSide
 	}
 	if r.Said != "" {
 		said := r.Said
