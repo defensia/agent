@@ -155,29 +155,82 @@ jobs:
       - name: Install Cosign
         uses: sigstore/cosign-installer@v3
 
+      # Signing writes to Sigstore's transparency log, and a release used to be
+      # lost whenever that log blinked. On 11 Dec 2026 v1.4.119 died here with
+      # "giving up after 4 attempt(s)" on the fourth of five artifacts, three
+      # already logged; the identical re-run passed minutes later. Nothing was
+      # wrong with the build.
+      #
+      # The log is NOT optional and is deliberately kept: SECURITY.md tells
+      # people to verify with `cosign verify-blob --key`, and cosign v2 requires
+      # a log entry for that to succeed. Signing with --tlog-upload=false would
+      # buy outage tolerance by breaking our own published verification for
+      # every user, forever. So the fix is patience, not a weaker promise.
+      #
+      # cosign's own 4 internal attempts span seconds. This spans minutes.
       - name: Sign release artifacts
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
         working-directory: build
         run: |
-          cosign sign-blob --key env://COSIGN_PRIVATE_KEY --yes \
-            --output-signature defensia-agent-linux-amd64.sig \
-            defensia-agent-linux-amd64
-          cosign sign-blob --key env://COSIGN_PRIVATE_KEY --yes \
-            --output-signature defensia-agent-linux-arm64.sig \
-            defensia-agent-linux-arm64
-          cosign sign-blob --key env://COSIGN_PRIVATE_KEY --yes \
-            --output-signature defensia-agent-linux-amd64-k8s.sig \
-            defensia-agent-linux-amd64-k8s
-          cosign sign-blob --key env://COSIGN_PRIVATE_KEY --yes \
-            --output-signature defensia-agent-linux-arm64-k8s.sig \
-            defensia-agent-linux-arm64-k8s
-          cosign sign-blob --key env://COSIGN_PRIVATE_KEY --yes \
-            --output-signature checksums.txt.sig \
-            checksums.txt
+          set -euo pipefail
 
+          # Retries on ANY failure, because a bad key or a missing file fails
+          # fast and identically every time: the attempts cost 5 minutes once,
+          # and the alternative is a human noticing a red release.
+          sign() {
+            local artifact="$1"
+            local attempt=1 delay=10
+            while true; do
+              if cosign sign-blob --key env://COSIGN_PRIVATE_KEY --yes \
+                   --output-signature "${artifact}.sig" "${artifact}"; then
+                return 0
+              fi
+              if [ "${attempt}" -ge 6 ]; then
+                echo "::error::signing ${artifact} failed after ${attempt} attempts"
+                return 1
+              fi
+              echo "::warning::signing ${artifact} failed (attempt ${attempt}/6), retrying in ${delay}s"
+              sleep "${delay}"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          for artifact in \
+            defensia-agent-linux-amd64 \
+            defensia-agent-linux-arm64 \
+            defensia-agent-linux-amd64-k8s \
+            defensia-agent-linux-arm64-k8s \
+            checksums.txt
+          do
+            sign "${artifact}"
+          done
+
+      # Same outage, no retry knob: this action has no equivalent of the loop
+      # above, so the retry is a second step guarded on the first one's outcome.
+      # Provenance stays a HARD requirement — the gate below fails the release
+      # if both attempts fail, because `gh attestation verify` is the other half
+      # of what SECURITY.md promises.
       - name: Attest build provenance
+        id: attest
+        uses: actions/attest-build-provenance@v2
+        continue-on-error: true
+        with:
+          subject-path: |
+            build/defensia-agent-linux-amd64
+            build/defensia-agent-linux-arm64
+            build/defensia-agent-linux-amd64-k8s
+            build/defensia-agent-linux-arm64-k8s
+
+      - name: Wait out a transparency log outage
+        if: steps.attest.outcome == 'failure'
+        run: sleep 60
+
+      - name: Attest build provenance (retry)
+        id: attest_retry
+        if: steps.attest.outcome == 'failure'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
@@ -301,7 +354,26 @@ jobs:
             org.opencontainers.image.source=https://github.com/defensia/agent
             org.opencontainers.image.version=${{ steps.version.outputs.VERSION }}
 
+      # This is the step that actually failed on v1.4.119, with
+      # "error creating tlog entry - (500) unexpected result from transparency
+      # log", AFTER the image had been pushed. The image was live and pullable
+      # with no provenance attached, which is the worst of the three outcomes:
+      # the chart's appVersion already pointed customers at that tag.
       - name: Attest Docker image provenance
+        id: attest_image
+        uses: actions/attest-build-provenance@v2
+        continue-on-error: true
+        with:
+          subject-name: ghcr.io/defensia/agent
+          subject-digest: ${{ steps.docker-build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Wait out a transparency log outage
+        if: steps.attest_image.outcome == 'failure'
+        run: sleep 60
+
+      - name: Attest Docker image provenance (retry)
+        if: steps.attest_image.outcome == 'failure'
         uses: actions/attest-build-provenance@v2
         with:
           subject-name: ghcr.io/defensia/agent
@@ -316,9 +388,24 @@ jobs:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
           COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
         run: |
-          cosign sign --key env://COSIGN_PRIVATE_KEY \
-            --yes \
-            ghcr.io/defensia/agent@${{ steps.docker-build.outputs.digest }}
+          set -euo pipefail
+
+          attempt=1
+          delay=10
+          while true; do
+            if cosign sign --key env://COSIGN_PRIVATE_KEY --yes \
+                 "ghcr.io/defensia/agent@${{ steps.docker-build.outputs.digest }}"; then
+              break
+            fi
+            if [ "${attempt}" -ge 6 ]; then
+              echo "::error::signing the image failed after ${attempt} attempts"
+              exit 1
+            fi
+            echo "::warning::signing the image failed (attempt ${attempt}/6), retrying in ${delay}s"
+            sleep "${delay}"
+            attempt=$((attempt + 1))
+            delay=$((delay * 2))
+          done
 
   promote:
     name: Promote staged release
