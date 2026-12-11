@@ -417,8 +417,21 @@ jobs:
           gpg --export-secret-keys > /tmp/secring.gpg
 
       - name: Package chart (signed)
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
+          # --version is what makes the PUBLISHED chart version advance. The
+          # chart ships in lockstep with the agent and has no release path of
+          # its own, so the released agent version IS the chart's version:
+          # derived from the tag, it is SemVer, it only ever increases, and
+          # there is no literal for anyone to forget to bump.
+          #
+          # Chart.yaml in git keeps 0.0.0-dev so a developer's helm
+          # lint/template/package works without a tag — and so a hand-run
+          # `helm package` can never produce something that outranks a real
+          # release. --version overrides it here; nothing is committed back.
           helm package charts/defensia-agent \
+            --version "${VERSION}" \
             --sign --key "Defensia" --keyring /tmp/secring.gpg \
             -d /tmp/charts
 
@@ -430,8 +443,14 @@ jobs:
 
       - name: Push chart with provenance to GHCR
         id: helm-push
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
-          CHART_VERSION=$(grep '^version:' charts/defensia-agent/Chart.yaml | awk '{print $2}')
+          # Same value the package step passed to --version, read from the tag
+          # rather than back out of Chart.yaml: the file is no longer the
+          # source of truth for the published version, and grepping it was how
+          # every release ended up pushed as 0.7.1.
+          CHART_VERSION="${VERSION}"
           CHART_TGZ="/tmp/charts/defensia-agent-${CHART_VERSION}.tgz"
           CHART_PROV="${CHART_TGZ}.prov"
 

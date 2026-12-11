@@ -18,9 +18,12 @@ helm install defensia-agent oci://ghcr.io/defensia/charts/defensia-agent \
 ## Upgrade
 
 ```bash
-helm upgrade defensia-agent oci://ghcr.io/defensia/charts/defensia-agent \
-  --version 0.6.1
+helm upgrade defensia-agent oci://ghcr.io/defensia/charts/defensia-agent
 ```
+
+The chart version is the agent version it ships — chart `1.4.119` deploys agent
+`1.4.119` — so pin with `--version 1.4.119` to hold a release, or leave it off
+to take the newest.
 
 ## Installing without a key
 
