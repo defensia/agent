@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -256,14 +257,55 @@ func seedForeign(t *testing.T, ips []string, ttl time.Duration, comment string) 
 // "defensia:" csf.tempban entry via `csf -tr` and fails the test if any
 // are still present afterwards — every ban-sync test's final safety net,
 // independent of whatever the test itself already cleaned up.
+//
+// When it does fail it has to say WHY, because this is the hard gate the
+// whole integration job hangs on. It used to discard the error from every
+// `csf -tr` and report only a count, so a leftover entry was indistinguishable
+// from a failed removal, and the failure read the same either way. The two
+// are different diagnoses:
+//
+//   - an entry we tried to remove and that is STILL there: csf refused, or
+//     said it removed it and did not;
+//   - an entry that was NOT there when we started removing: something added
+//     it while cleanup was running, which is a live writer we failed to
+//     drain, not a cleanup problem at all.
+//
+// So both are reported separately, with whatever csf said.
 func cleanupTagged(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {
-		for ip := range taggedSet(readTempban(t)) {
-			sh(t, "csf", "-tr", ip)
+		before := taggedSet(readTempban(t))
+		failures := map[string]string{}
+		for ip := range before {
+			if out, err := sh(t, "csf", "-tr", ip); err != nil {
+				failures[ip] = fmt.Sprintf("%v: %s", err, out)
+			}
 		}
-		if left := taggedSet(readTempban(t)); len(left) > 0 {
-			t.Errorf("cleanupTagged: %d defensia: entries still present: %v", len(left), left)
+
+		left := taggedSet(readTempban(t))
+		if len(left) == 0 {
+			return
+		}
+
+		var stuck, added []string
+		for ip := range left {
+			if before[ip] {
+				stuck = append(stuck, fmt.Sprintf("%s (csf -tr said %q)", ip, failures[ip]))
+
+				continue
+			}
+			added = append(added, ip)
+		}
+		sort.Strings(stuck)
+		sort.Strings(added)
+
+		if len(stuck) > 0 {
+			t.Errorf("cleanupTagged: %d of %d entries survived removal: %s",
+				len(stuck), len(before), strings.Join(stuck, ", "))
+		}
+		if len(added) > 0 {
+			t.Errorf("cleanupTagged: %d entries appeared DURING cleanup, so a writer was still running: %s",
+				len(added), strings.Join(added, ", "))
 		}
 	})
 }
