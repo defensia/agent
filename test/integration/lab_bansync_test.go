@@ -334,11 +334,31 @@ func TestLabBanSyncBurst1000(t *testing.T) {
 		burstSet[ip] = true
 	}
 
+	// The guarantee is that ApplySync hands the work to the worker and
+	// returns — not that it is fast. Asserting < 50ms measured the wrong
+	// thing: it failed on a loaded CI runner at 94ms while the guarantee it
+	// protects was never in doubt, because a blocking ApplySync would have
+	// taken the minutes the convergence poll below needs, not milliseconds.
+	// A test that fails on the mood of the runner teaches people to ignore
+	// red CI, which is expensive in its own right.
+	//
+	// So prove the property instead: when the call returns, the work must
+	// still be OUTSTANDING. appliedAtReturn is compared against maxTotal
+	// further down — whatever the machine's speed, a call that blocked would
+	// have left nothing for the poll to observe.
 	start := time.Now()
 	m.ApplySync(firewall.SyncInput{Executor: "csf", Bans: bans})
-	if d := time.Since(start); d > 50*time.Millisecond {
-		t.Errorf("ApplySync took %s, want < 50ms (must never block)", d)
+	elapsed := time.Since(start)
+	appliedAtReturn := len(taggedSet(readTempban(t)))
+
+	// A generous ceiling kept only to catch genuine blocking: applying even
+	// the capped share of 1,000 bans through a rate-limited `csf -td` takes
+	// seconds at minimum, so two is twenty times the worst return yet seen
+	// and still an order of magnitude below anything that actually blocked.
+	if elapsed > 2*time.Second {
+		t.Errorf("ApplySync took %s, want well under 2s (must never block)", elapsed)
 	}
+	t.Logf("ApplySync returned in %s with %d of %d bans already applied", elapsed, appliedAtReturn, len(bans))
 
 	maxTotal := 0
 	lastTagged := -1
@@ -379,6 +399,13 @@ func TestLabBanSyncBurst1000(t *testing.T) {
 
 	if maxTotal > limit {
 		t.Errorf("max total tempban entries = %d, want <= %d", maxTotal, limit)
+	}
+
+	// The non-blocking assertion, stated relatively so no hardware assumption
+	// enters it: if ApplySync had done the work before returning, there would
+	// have been nothing left for the convergence poll to watch appear.
+	if appliedAtReturn >= maxTotal && maxTotal > 0 {
+		t.Errorf("ApplySync returned with %d of an eventual %d entries already in place — it blocked", appliedAtReturn, maxTotal)
 	}
 	finalForeign := foreignSet(readTempban(t))
 	for _, ip := range foreign {
