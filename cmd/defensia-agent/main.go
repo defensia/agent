@@ -1055,6 +1055,14 @@ func runAgent() {
 					return 0
 				}(),
 				EventPipeline: apiClient.EventPipelineStats(),
+				// Reads and RESETS the mail watcher's delivery counters, so
+				// it belongs to the periodic heartbeat and only to that one.
+				// The update-check heartbeat in the OnUpdateRequested handler
+				// above deliberately does not carry it: that request's error
+				// path logs and returns, so flushing an interval's counts
+				// into it would throw them away on any failed update check.
+				// Nil watcher (no mail server here) sends no block.
+				MailDelivery: mailW.FlushDelivery(),
 				Metrics: &api.SystemMetrics{
 					CPUPercent:    sysMetrics.CPUPercent,
 					MemoryTotal:   sysMetrics.MemoryTotal,
