@@ -205,18 +205,45 @@ func (o mailObservation) details(attempts int) map[string]string {
 //	postfix/smtp[12]: A1B2: to=<x@consumer-isp.example>,
 //	  relay=mx-20.eu-west.mailhost.example[198.51.100.20]:25, dsn=4.0.0,
 //	  status=deferred (host mx-20.eu-west.mailhost.example[198.51.100.20]
-//	  said: 451-conn-401: IP [203.0.113.7] is listed on Cloudmark CSI Suspect)
+//	  refused to talk to me: 451-conn-401: IP [203.0.113.7] is listed on
+//	  Cloudmark CSI Suspect - is 451 cu)
+//
+// This example said "said:" until 11 Dec 2026, and it was wrong. It had been
+// reconstructed from the customer's prose rather than copied from their log,
+// the parser was written to match the reconstruction, and the tests agreed
+// with the parser — so the one refusal the feature exists to surface produced
+// no event for a week while everything was green. Paste the line.
 //
 // These never reach recordAttempt. There is no attacker here: the IP in the
 // message is OURS, the remote host is a legitimate receiver, and banning
 // anything on the strength of one would be exactly backwards.
 var (
 	mailDeliveryStatusPattern = regexp.MustCompile(`status=(deferred|bounced)\b`)
-	mailDeliveryHostPattern   = regexp.MustCompile(`host (\S+?)\[([0-9a-fA-F.:]+)\] said`)
+	mailDeliveryHostPattern   = regexp.MustCompile(`host (\S+?)\[([0-9a-fA-F.:]+)\] (?:said|refused to talk to me)`)
 	mailDeliveryCodePattern   = regexp.MustCompile(`said: (\d{3})`)
 	mailDeliveryDSNPattern    = regexp.MustCompile(`dsn=(\d\.\d\.\d+)`)
 	mailDeliveryRelayPattern  = regexp.MustCompile(`relay=(\S+?)[\[,]`)
 	mailDeliverySaidPattern   = regexp.MustCompile(`said: (.*?)(?: \(in reply to |\)\s*$|$)`)
+
+	// The OTHER wording, and the one that mattered most. When a receiver
+	// refuses the CONNECTION rather than a message, Postfix writes "refused to
+	// talk to me:" and never "said:" — so the pattern above missed it, and with
+	// it the single refusal this whole feature was built to see:
+	//
+	//	status=deferred (host mx.recv.example[198.51.100.20] refused to talk
+	//	  to me: 451-conn-401: IP [203.0.113.7] is listed on Cloudmark CSI
+	//	  Suspect - is 451 cu)
+	//
+	// Measured on a real estate 11 Dec 2026: 3,636 of that customer's 3,894
+	// refusal lines in a fortnight were this one shape — 93% of their refusal
+	// volume, producing zero events. The doc comment above this block had
+	// reconstructed the line with "said:" from the customer's prose rather than
+	// from their log, and every test was written against the reconstruction.
+	mailDeliveryRefusedToTalkPattern = regexp.MustCompile(`refused to talk to me: (.*?)(?:\)\s*$|$)`)
+
+	// The reply code of a connection-level refusal leads its text
+	// ("451-conn-401: ..."), rather than following a "said:".
+	mailDeliveryLeadingCodePattern = regexp.MustCompile(`^(\d{3})`)
 
 	// The queue id sits immediately after the program tag and is what makes a
 	// refusal traceable: without it the event says a receiver refused
@@ -256,23 +283,60 @@ type mailRefusal struct {
 	Forwarded bool   // orig_to was present: this message was aliased or forwarded by us
 	SRS       bool   // an SRS-rewritten address is involved on one side or the other
 	SRSSide   string // orig_to (a forward) | recipient (a DSN back up a forward chain)
+
+	// Scope is "message" or "connection", and the difference is not cosmetic.
+	// A message refusal is about the message named by QueueID. A connection
+	// refusal is the receiver declining to talk to this server AT ALL: it
+	// affects every message queued for that host, it carries no recipient and
+	// no receiver wording about mail, and its queue id is ours — it names the
+	// message that happened to be at the head of the queue, not anything the
+	// receiver had an opinion about.
+	//
+	// So a connection refusal must never be counted as a refused message. The
+	// customer who reported the gap warned about exactly this before we built
+	// it: "if your agent treats it as a refusal of a message, it will attribute
+	// a transport block to a message that never existed."
+	Scope string
 }
 
-// observeMailRefusal matches an outbound delivery failure. Requires both a
-// status= and a "said:" — a deferral with no remote answer (connection timed
-// out, DNS failure) is our own plumbing, not a reputation signal, and would
-// only add noise to a card about how receivers see us.
+// observeMailRefusal matches an outbound delivery failure. It requires a
+// status= and an answer FROM THE FAR SIDE, in either of the two wordings
+// Postfix uses: "said:" for a message the receiver refused, and "refused to
+// talk to me:" for a connection it declined. A deferral with neither — a
+// connection timed out, a DNS failure — is our own plumbing, not a reputation
+// signal, and would only add noise to a card about how receivers see us.
+//
+// Requiring "said:" alone was the original bug: it is the wording a receiver
+// uses about a MESSAGE, and the refusal this feature exists to surface is
+// about the CONNECTION.
 func observeMailRefusal(line string) (mailRefusal, bool) {
 	st := mailDeliveryStatusPattern.FindStringSubmatch(line)
 	if st == nil {
 		return mailRefusal{}, false
 	}
-	code := mailDeliveryCodePattern.FindStringSubmatch(line)
-	if code == nil {
+
+	var r mailRefusal
+	switch {
+	case mailDeliveryCodePattern.MatchString(line):
+		r = mailRefusal{Status: st[1], Scope: "message"}
+		r.Code = mailDeliveryCodePattern.FindStringSubmatch(line)[1]
+
+	case mailDeliveryRefusedToTalkPattern.MatchString(line):
+		said := strings.TrimRight(strings.TrimSpace(
+			mailDeliveryRefusedToTalkPattern.FindStringSubmatch(line)[1]), ")")
+		c := mailDeliveryLeadingCodePattern.FindStringSubmatch(said)
+		if c == nil {
+			// The far side answered something, but not with a reply code we can
+			// classify as permanent or temporary. Reporting it without that
+			// would put a row in the Mail tab that cannot say whether the
+			// operator has work to do.
+			return mailRefusal{}, false
+		}
+		r = mailRefusal{Status: st[1], Scope: "connection", Code: c[1], Said: said}
+
+	default:
 		return mailRefusal{}, false
 	}
-
-	r := mailRefusal{Status: st[1], Code: code[1]}
 	if m := mailDeliveryHostPattern.FindStringSubmatch(line); m != nil {
 		r.Host, r.HostIP = m[1], m[2]
 	} else if m := mailDeliveryRelayPattern.FindStringSubmatch(line); m != nil {
@@ -283,6 +347,13 @@ func observeMailRefusal(line string) (mailRefusal, bool) {
 	}
 	if m := mailDeliverySaidPattern.FindStringSubmatch(line); m != nil {
 		r.Said = strings.TrimRight(strings.TrimSpace(m[1]), ")")
+	}
+	// A connection refusal names no recipient and no forwarded address: the
+	// receiver hung up before any of that was offered. Reading them off the
+	// line anyway would describe the message that happened to be at the head
+	// of the queue as though the receiver had refused it.
+	if r.Scope == "connection" {
+		return r, true
 	}
 	if to := firstSubmatch(line, []*regexp.Regexp{mailRcptPattern}); to != "" {
 		if i := strings.LastIndex(to, "@"); i >= 0 && i+1 < len(to) {
@@ -334,6 +405,15 @@ func (r mailRefusal) details(occurrences, messages int, capped bool) map[string]
 		"status":      r.Status,
 		"smtp_code":   r.Code,
 		"occurrences": strconv.Itoa(occurrences),
+	}
+	// Scope tells the reader what this refusal was ABOUT, and a connection
+	// refusal is the more serious of the two: it is not one message turned
+	// away, it is the receiver declining this server. It deliberately carries
+	// no queue_id, no rcpt_domain and no `messages` — the receiver hung up
+	// before a message was offered, so every one of those would describe
+	// whatever happened to be at the head of the queue.
+	if r.Scope != "" {
+		d["scope"] = r.Scope
 	}
 	// `messages` is the number of DISTINCT queued messages behind those
 	// occurrences, and it is the figure a human should reason about. Postfix
@@ -832,7 +912,17 @@ func (w *MailWatcher) recordRefusal(r mailRefusal) {
 		win.noteMessage(r.QueueID)
 		w.refusals[key] = win
 		w.mu.Unlock()
-		go w.onEvent("", "mail_delivery_refused", "info", r.details(1, 1, false))
+
+		// A connection refusal has no queue id, so it contributes nothing to
+		// the distinct-message count — which is the whole point: 3,636 of one
+		// customer's 3,894 refusal lines were connection blocks, and counting
+		// those as 3,636 refused messages would be the retry-inflation bug
+		// again in a new disguise.
+		firstMsgs := 0
+		if r.QueueID != "" {
+			firstMsgs = 1
+		}
+		go w.onEvent("", "mail_delivery_refused", "info", r.details(1, firstMsgs, false))
 
 		return
 	}

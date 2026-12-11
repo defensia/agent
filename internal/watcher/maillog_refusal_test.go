@@ -266,3 +266,133 @@ func queueIDOf(t *testing.T, line string) string {
 
 	return m[1]
 }
+
+// connectBlockLine is the shape that mattered most and that we could not see.
+// A receiver refusing the CONNECTION writes "refused to talk to me:", never
+// "said:", so requiring "said:" missed it — and 93% of one real estate's
+// refusal volume (3,636 of 3,894 lines in a fortnight) was this one shape,
+// producing zero events. It is also the exact refusal this feature was built
+// to surface: a reputation system that publishes nothing queryable, telling us
+// so in the only place it ever says anything.
+//
+// Addresses and hostnames are documentation ranges; the SHAPE is what the
+// parser has to survive.
+const connectBlockLine = `2026-12-10T12:08:27.197061+00:00 mail postfix/smtp[1234]: B62D9FEB8D: ` +
+	`to=<recipient@remote.example>, orig_to=<alias@fwd.example>, ` +
+	`relay=mx-20.recv.example[203.0.113.42]:25, delay=3.5, dsn=4.0.0, status=deferred ` +
+	`(host mx-20.recv.example[203.0.113.42] refused to talk to me: ` +
+	`451-conn-401: IP [198.51.100.7] is listed on Cloudmark CSI Suspect - is 451 cu)`
+
+func TestRefusalSeesAConnectionBlock(t *testing.T) {
+	r, ok := observeMailRefusal(connectBlockLine)
+	if !ok {
+		t.Fatal("a connection refusal produced no observation at all — this was the bug")
+	}
+	if r.Scope != "connection" {
+		t.Errorf("scope = %q, want connection", r.Scope)
+	}
+	if r.Code != "451" {
+		t.Errorf("code = %q, want 451 (it leads the text, there is no \"said:\")", r.Code)
+	}
+	if !strings.Contains(r.Said, "Cloudmark CSI Suspect") {
+		t.Errorf("refusal text = %q, want the receiver's own words", r.Said)
+	}
+	if r.Host != "mx-20.recv.example" || r.HostIP != "203.0.113.42" {
+		t.Errorf("host/ip = %q/%q, want the receiving host and its address", r.Host, r.HostIP)
+	}
+}
+
+// The constraint the reporting customer gave us before we built it: "if your
+// agent treats it as a refusal of a message, it will attribute a transport
+// block to a message that never existed." The queue id on these lines names
+// whatever was at the head of the queue, so none of the message-shaped fields
+// may be populated from one.
+func TestConnectionBlockIsNotAboutAMessage(t *testing.T) {
+	r, ok := observeMailRefusal(connectBlockLine)
+	if !ok {
+		t.Fatal("no observation")
+	}
+	if r.QueueID != "" {
+		t.Errorf("queue_id = %q, want empty: the receiver never saw that message", r.QueueID)
+	}
+	if r.Rcpt != "" {
+		t.Errorf("rcpt_domain = %q, want empty: the receiver hung up before RCPT", r.Rcpt)
+	}
+	if r.Forwarded || r.SRS {
+		t.Errorf("forwarded=%v srs=%v, want both false: the line's orig_to belongs to a queued message, not to this block", r.Forwarded, r.SRS)
+	}
+
+	var mu sync.Mutex
+	var got []map[string]string
+	w := &MailWatcher{onEvent: func(ip, typ, sev string, d map[string]string) {
+		mu.Lock()
+		got = append(got, d)
+		mu.Unlock()
+	}}
+	w.processLine(connectBlockLine)
+	time.Sleep(50 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("events = %d, want 1", len(got))
+	}
+	if got[0]["scope"] != "connection" {
+		t.Errorf("scope = %q, want connection", got[0]["scope"])
+	}
+	if v, present := got[0]["messages"]; present {
+		t.Errorf("messages = %q, want absent: counting connection blocks as messages is the inflation bug again", v)
+	}
+	if v, present := got[0]["queue_id"]; present {
+		t.Errorf("queue_id = %q, want absent", v)
+	}
+}
+
+// A connection block repeats for every queued message and every retry, so the
+// storm has to collapse — and still must not turn into a message count.
+func TestConnectionBlockStormCountsAttemptsNotMessages(t *testing.T) {
+	var mu sync.Mutex
+	var got []map[string]string
+	w := &MailWatcher{onEvent: func(ip, typ, sev string, d map[string]string) {
+		mu.Lock()
+		got = append(got, d)
+		mu.Unlock()
+	}}
+
+	w.processLine(connectBlockLine)
+	for i := 0; i < 99; i++ {
+		w.processLine(connectBlockLine)
+	}
+	ageRefusalWindows(w)
+	w.processLine(connectBlockLine)
+
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("events = %d, want 2", len(got))
+	}
+	if got[1]["occurrences"] != "100" {
+		t.Errorf("occurrences = %q, want 100 attempts", got[1]["occurrences"])
+	}
+	if v, present := got[1]["messages"]; present {
+		t.Errorf("messages = %q, want absent even after 100 attempts", v)
+	}
+}
+
+// The other half of the gate: a deferral where the far side said nothing at
+// all is our own plumbing and must still be ignored. Widening the parser to
+// see connection refusals must not widen it to see our own timeouts.
+func TestRefusalStillIgnoresOurOwnPlumbing(t *testing.T) {
+	lines := map[string]string{
+		"connection timed out": `2026-12-10T12:00:00.000000+00:00 mail postfix/smtp[1234]: A1B2C3D4E5F: to=<recipient@remote.example>, relay=mx.recv.example[203.0.113.9]:25, delay=30, dsn=4.4.1, status=deferred (connect to mx.recv.example[203.0.113.9]:25: Connection timed out)`,
+		"dns failure":          `2026-12-10T12:00:00.000000+00:00 mail postfix/smtp[1234]: A1B2C3D4E60: to=<recipient@remote.example>, relay=none, delay=0.1, dsn=4.4.3, status=deferred (Host or domain name not found. Name service error for name=remote.example type=AAAA: Host not found)`,
+		"refused with no code": `2026-12-10T12:00:00.000000+00:00 mail postfix/smtp[1234]: A1B2C3D4E61: to=<recipient@remote.example>, relay=mx.recv.example[203.0.113.9]:25, delay=2, dsn=4.0.0, status=deferred (host mx.recv.example[203.0.113.9] refused to talk to me: go away)`,
+	}
+
+	for name, line := range lines {
+		if _, ok := observeMailRefusal(line); ok {
+			t.Errorf("%s: produced a refusal observation, want ignored", name)
+		}
+	}
+}
