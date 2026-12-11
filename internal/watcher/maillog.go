@@ -7,10 +7,13 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/defensia/agent/internal/mailwire"
 )
 
 // MailPattern pairs a compiled regex with the event type and reason it represents.
@@ -473,6 +476,156 @@ func (r mailRefusal) details(occurrences, messages int, capped bool) map[string]
 // mailSaidMaxLen caps the remote receiver's own text.
 const mailSaidMaxLen = 300
 
+// ── Outbound delivery tally ───────────────────────────────────────────
+//
+// The refusal path above reports the failures. On its own a failure count
+// cannot be read: "8 refused" is an ordinary morning for a server that sent
+// 420 messages and an emergency for one that sent 11, and the panel showed
+// the same 8 for both. Postfix writes the successes on the SAME lines, in the
+// same format, in the file we already tail — status=sent was parsed nowhere
+// and the denominator was discarded. The customer this feature was built with
+// worked her own rate out by hand.
+//
+// These patterns are deliberately separate from the refusal ones above rather
+// than a widening of them. A success is not a refusal: it must never reach
+// recordRefusal, the dedup windows, the ban path or the whitelist, and the
+// cheapest way to guarantee that is for the two to share no gate.
+//
+// The tally is an aggregate shipped in the heartbeat, never an event — see
+// mailwire.Delivery for why one event per delivered message is not an option.
+var (
+	// All three outcomes, successes included. A deferral is not a failure yet
+	// (Postfix will retry) but it is not delivered either, and a server whose
+	// mail is all deferring is in trouble that a sent/bounced split hides.
+	mailTallyStatusPattern = regexp.MustCompile(`status=(sent|deferred|bounced)\b`)
+
+	// relay=HOST[ADDR]:PORT. The bracketed address is what separates mail
+	// going to the internet from mail being dropped in a mailbox here:
+	// Postfix writes relay=local, relay=virtual or
+	// relay=host[/var/run/dovecot/lmtp] for a local delivery, and those are
+	// INBOUND mail arriving, not us sending. On any server that also receives
+	// mail they are most of the status=sent lines in the file, so counting
+	// them would bury the outbound rate under inbound volume. A unix socket
+	// path in the brackets is rejected by ParseIP, which is the check.
+	//
+	// relay=none (a DNS failure, a connection that never opened) is skipped
+	// for the opposite reason: there is no receiver to attribute it to.
+	mailTallyRelayPattern = regexp.MustCompile(`relay=([^\[\s,]+)\[([^\]]+)\]`)
+
+	// The envelope sender is NOT on the delivery line. The delivery line
+	// carries the recipient; only the queue line names who sent it, so the
+	// sender has to be correlated by queue id across two lines. That is why
+	// mailwire.Row.Sender can legitimately be empty, and why there is a
+	// bounded correlation table below rather than one more capture group.
+	mailSenderPattern = regexp.MustCompile(`postfix/(?:qmgr|pickup)\[\d+\]: ([0-9A-Za-z]{6,24}): .*?from=<([^>]*)>`)
+)
+
+// mailDeliveryMaxRows bounds the tally, and with it the heartbeat payload.
+// A pair is (receiving host, sending address); a normal server has a handful,
+// a busy relay more. Past the cap no new pair is tracked and rows_capped says
+// so, because a heartbeat that grows without limit is a worse failure than an
+// incomplete reading that admits it.
+const mailDeliveryMaxRows = 128
+
+// mailDeliveryMaxMessages bounds the distinct-message table, which is what
+// stops forty-one retries of one message counting as forty-one. Past the cap
+// a line is still counted as an attempt but not as a message, every message
+// count becomes a floor, and messages_capped says so — the same choice, for
+// the same reason, as mailRefusalMaxMsgIDs.
+const mailDeliveryMaxMessages = 2048
+
+// mailSenderMaxKeys bounds the queue-id to envelope-sender table. At the cap
+// it starts over rather than grow, exactly like the refusal dedup table: the
+// cost is that some rows lose their sender for a while, which an empty
+// Row.Sender already means, and leaking memory on a customer's mail server is
+// not a trade we make for a reporting field.
+const mailSenderMaxKeys = 2048
+
+// mailDelivery is what one outbound delivery line contributes to the tally.
+type mailDelivery struct {
+	Host    string // the relay Postfix handed it to, as the log names it
+	HostIP  string // that relay's address
+	Status  string // sent | deferred | bounced
+	QueueID string // Postfix queue id, "" when the line carries none
+}
+
+// observeMailDelivery matches an outbound delivery line of any outcome and
+// reads out what the tally is keyed on. Returns false for a local delivery,
+// for a line with no receiver to attribute (relay=none), and for everything
+// that is not a delivery line.
+//
+// It reuses mailQueueIDPattern rather than its own: the queue id is the same
+// field in the same position, and the NOQUEUE exclusion there — NOQUEUE marks
+// a rejection of INBOUND mail — applies here for the same reason.
+func observeMailDelivery(line string) (mailDelivery, bool) {
+	st := mailTallyStatusPattern.FindStringSubmatch(line)
+	if st == nil {
+		return mailDelivery{}, false
+	}
+
+	m := mailTallyRelayPattern.FindStringSubmatch(line)
+	if m == nil || net.ParseIP(m[2]) == nil {
+		return mailDelivery{}, false
+	}
+
+	d := mailDelivery{Host: m[1], HostIP: m[2], Status: st[1]}
+	if q := mailQueueIDPattern.FindStringSubmatch(line); q != nil && q[1] != "NOQUEUE" {
+		d.QueueID = q[1]
+	}
+
+	return d, true
+}
+
+// observeMailSender reads the queue line that names the envelope sender, so a
+// delivery line arriving later can be attributed to the address that sent it.
+//
+// A null sender — from=<>, which is what Postfix writes for a bounce we
+// generate ourselves — is not recorded: there is no sending address to
+// attribute, and reporting one would invent it.
+func observeMailSender(line string) (queueID, sender string, ok bool) {
+	m := mailSenderPattern.FindStringSubmatch(line)
+	if m == nil || m[2] == "" {
+		return "", "", false
+	}
+
+	return m[1], m[2], true
+}
+
+// mailDeliveryKey is one row's identity: who received, and who sent.
+type mailDeliveryKey struct {
+	Host   string
+	Sender string
+}
+
+// deliveryTally is one row's running counts. sent/deferred/bounced are
+// distinct messages per receiving host; attempts is log lines.
+type deliveryTally struct {
+	hostIP   string
+	sent     int
+	deferred int
+	bounced  int
+	attempts int
+}
+
+// add moves a message onto (n=1) or off (n=-1) one of the three states.
+func (t *deliveryTally) add(status string, n int) {
+	switch status {
+	case "sent":
+		t.sent += n
+	case "deferred":
+		t.deferred += n
+	case "bounced":
+		t.bounced += n
+	}
+}
+
+// mailMsgState is where one message is currently counted, so that when it
+// moves — deferred, then delivered — it is counted once rather than twice.
+type mailMsgState struct {
+	key    mailDeliveryKey
+	status string
+}
+
 // mailRefusalDedupWindow collapses a flood of identical refusals. A server in
 // reputation trouble retries every queued message against the same MX with the
 // same code, so one event per refusal per window — carrying how many were seen
@@ -556,6 +709,24 @@ type MailWatcher struct {
 	// refusals tracks outbound delivery refusals per (receiving host, code)
 	// for mailRefusalDedupWindow: first seen, and how many since.
 	refusals map[string]*refusalWindow
+
+	// The outbound delivery tally the heartbeat ships, which is the
+	// denominator the refusal events above never had. Reset by FlushDelivery.
+	//
+	// delivery holds one row per (receiving host, envelope sender).
+	// deliveryMsgs remembers where each message is currently counted, keyed
+	// on (queue id, receiving host), so a retry storm of one message is one
+	// message and a message that defers then lands is counted once.
+	// senders correlates a queue id to the address that sent it, read off the
+	// queue line, because the delivery line never carries it. It deliberately
+	// SURVIVES a flush: a message queued just before one is delivered just
+	// after, and clearing it would lose the sender for exactly that mail.
+	delivery           map[mailDeliveryKey]*deliveryTally
+	deliveryMsgs       map[string]mailMsgState
+	senders            map[string]string
+	deliveryStart      time.Time
+	deliveryRowsCapped bool
+	deliveryMsgsCapped bool
 }
 
 type refusalWindow struct {
@@ -641,6 +812,14 @@ func NewMailWatcher(onBan BanFunc) *MailWatcher {
 		banned:    make(map[string]bool),
 		whitelist: make(map[string]bool),
 		namedSMTP: make(map[string][]time.Time),
+
+		// The first heartbeat's window starts now, not at the first message:
+		// a window measured from the first delivery would report a rate per
+		// "0 seconds" on a server that sent one message and then went quiet.
+		delivery:      make(map[mailDeliveryKey]*deliveryTally),
+		deliveryMsgs:  make(map[string]mailMsgState),
+		senders:       make(map[string]string),
+		deliveryStart: time.Now(),
 	}
 }
 
@@ -864,12 +1043,43 @@ func observeMailLine(line string) (mailObservation, bool) {
 }
 
 func (w *MailWatcher) processLine(line string) {
-	// Outbound first and returning either way: a refusal line carries an IP in
-	// the receiver's message ("IP [x] is listed on ...") that an inbound
-	// pattern could otherwise match and treat as an attacker — ours.
+	// The queue line comes first because it is the only line that names the
+	// envelope sender, and the delivery lines below are attributed with it.
+	// Postfix writes it before any delivery attempt, so by the time a status=
+	// line for that message arrives the sender is already known.
+	if qid, sender, ok := observeMailSender(line); ok {
+		w.noteSender(qid, sender)
+
+		return
+	}
+
+	// The outbound tally reads every delivery line, successes included: it is
+	// the denominator that makes a refusal count readable at all. It only
+	// counts — no event, no ban, no dedup window, no whitelist. A delivered
+	// message must never become an event.
+	tallied := false
+	if d, ok := observeMailDelivery(line); ok {
+		w.recordDelivery(d)
+		tallied = true
+	}
+
+	// Outbound refusal next and returning either way: a refusal line carries
+	// an IP in the receiver's message ("IP [x] is listed on ...") that an
+	// inbound pattern could otherwise match and treat as an attacker — ours.
+	//
+	// This gate is asked independently of the tally above rather than nested
+	// inside it, so which lines produce a refusal EVENT is exactly what it was
+	// before the tally existed. The two paths answer different questions and
+	// neither may narrow the other.
 	if r, ok := observeMailRefusal(line); ok {
 		w.recordRefusal(r)
 
+		return
+	}
+
+	// A delivery line is our own mail going out whatever its outcome, so a
+	// success stops here instead of being offered to the inbound patterns.
+	if tallied {
 		return
 	}
 
@@ -959,6 +1169,192 @@ func (w *MailWatcher) pruneRefusalsLocked(now time.Time) {
 	if len(w.refusals) >= mailRefusalMaxKeys {
 		log.Printf("[mailwatcher] refusal dedup table full (%d keys), starting over", len(w.refusals))
 		w.refusals = map[string]*refusalWindow{}
+	}
+}
+
+// noteSender records which address queued a message, so a delivery line
+// arriving later can be attributed to it. Never emits anything: a message
+// being queued is not an event.
+func (w *MailWatcher) noteSender(queueID, sender string) {
+	if queueID == "" || sender == "" {
+		return
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.senders == nil {
+		w.senders = map[string]string{}
+	}
+	if len(w.senders) >= mailSenderMaxKeys {
+		log.Printf("[mailwatcher] sender table full (%d queue ids), starting over", len(w.senders))
+		w.senders = map[string]string{}
+	}
+	w.senders[queueID] = strings.ToLower(sender)
+}
+
+// recordDelivery adds one delivery line to the tally. It never emits an
+// event, never bans, never consults the whitelist and never touches the
+// refusal dedup windows: this is counting, and the counts leave the agent in
+// the heartbeat.
+func (w *MailWatcher) recordDelivery(d mailDelivery) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.delivery == nil {
+		w.delivery = map[mailDeliveryKey]*deliveryTally{}
+	}
+	if w.deliveryStart.IsZero() {
+		w.deliveryStart = time.Now()
+	}
+
+	key := mailDeliveryKey{Host: d.Host, Sender: w.senders[d.QueueID]}
+	row, ok := w.delivery[key]
+	if !ok {
+		if len(w.delivery) >= mailDeliveryMaxRows {
+			w.deliveryRowsCapped = true
+
+			return
+		}
+		row = &deliveryTally{hostIP: d.HostIP}
+		w.delivery[key] = row
+	}
+	row.attempts++
+
+	// Without a queue id a retry cannot be told from a second message, and
+	// counting the line as a message is the 51x overcount that made us choose
+	// distinct messages as the unit in the first place. The attempt above
+	// still counts: the line was real.
+	if d.QueueID == "" {
+		return
+	}
+
+	// The tally reads the queue id even on a connection-level refusal, where
+	// the EVENT deliberately does not. The two are answering different
+	// questions: the event must not claim a receiver refused a particular
+	// message when it hung up before any was offered, while the tally only
+	// needs to know that the message named on this line is one message and
+	// not forty-one retries of it. Postfix will retry it, so counting it as
+	// deferred at this host is what happened.
+	//
+	// Keyed on (message, receiving host) rather than the message alone. A
+	// message accepted by one MX and deferred by the fallback is a success at
+	// the first and a deferral at the second, and a multi-recipient message
+	// delivered to two hosts is one delivery at each. Keying on the message
+	// alone would move the count off a host that did take the mail.
+	mkey := d.QueueID + "\x00" + d.Host
+	prev, seen := w.deliveryMsgs[mkey]
+	switch {
+	case seen && prev.key == key && prev.status == d.Status:
+		// A retry of something already counted in this state: the attempt is
+		// counted, the message is not counted twice.
+		return
+
+	case seen:
+		// The message moved — deferred, then delivered. Take it off the row
+		// and state it was counted in, so the window reports it once.
+		if old := w.delivery[prev.key]; old != nil {
+			old.add(prev.status, -1)
+		}
+
+	default:
+		if w.deliveryMsgs == nil {
+			w.deliveryMsgs = map[string]mailMsgState{}
+		}
+		if len(w.deliveryMsgs) >= mailDeliveryMaxMessages {
+			// Past the cap the message counts become floors and say so,
+			// rather than being inflated by retries or silently dropped.
+			w.deliveryMsgsCapped = true
+
+			return
+		}
+	}
+
+	w.deliveryMsgs[mkey] = mailMsgState{key: key, status: d.Status}
+	row.add(d.Status, 1)
+}
+
+// FlushDelivery returns the outbound delivery tally accumulated since the
+// last call and resets it, which is how a periodic heartbeat carries it. It
+// is safe on a nil watcher, so a host with no mail server needs no guard at
+// the call site and simply sends no block.
+//
+// The counts live in memory only, and an agent restart — a self-update is one
+// — loses the interval in progress. That is a decision, not an oversight:
+//
+//   - At most one heartbeat interval is ever at risk, because the counters are
+//     read and reset on every heartbeat.
+//   - Persisting them would mean writing to disk on a customer's mail server
+//     as fast as Postfix writes log lines, plus a crash-consistency problem,
+//     to protect under a minute of a REPORTING aggregate.
+//   - The loss is symmetric: sent, deferred and bounced disappear together,
+//     so the rate — the number the product shows — stays correct and only the
+//     absolute volume of that one minute is understated. A rate that survives
+//     a restart is the property worth having here.
+//
+// For the same reason a heartbeat that fails to reach the panel loses its
+// interval: the flush has already happened by the time the request is sent.
+// Known, accepted, and the same symmetric loss.
+func (w *MailWatcher) FlushDelivery() *mailwire.Delivery {
+	if w == nil {
+		return nil
+	}
+
+	now := time.Now()
+
+	w.mu.Lock()
+	rows := make([]mailwire.Row, 0, len(w.delivery))
+	for key, t := range w.delivery {
+		rows = append(rows, mailwire.Row{
+			ReceivingHost: key.Host,
+			ReceivingIP:   t.hostIP,
+			Sender:        key.Sender,
+			Sent:          t.sent,
+			Deferred:      t.deferred,
+			Bounced:       t.bounced,
+			Attempts:      t.attempts,
+		})
+	}
+	start := w.deliveryStart
+	rowsCapped, msgsCapped := w.deliveryRowsCapped, w.deliveryMsgsCapped
+
+	// deliveryMsgs resets with the counts, which means a message still
+	// deferring across two heartbeats is counted as deferred in both. That is
+	// the honest reading of a per-interval window — it was deferred in each —
+	// and the alternative, carrying message state forward for ever, is an
+	// unbounded table on a server whose mail is stuck.
+	//
+	// senders is NOT reset: see the field comment.
+	w.delivery = map[mailDeliveryKey]*deliveryTally{}
+	w.deliveryMsgs = map[string]mailMsgState{}
+	w.deliveryStart = now
+	w.deliveryRowsCapped, w.deliveryMsgsCapped = false, false
+	w.mu.Unlock()
+
+	// Heaviest pair first, then by name: Go randomises map iteration, and a
+	// payload whose rows shuffle between heartbeats is harder to diff, harder
+	// to test, and loses the mail that matters first if anything truncates it.
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Attempts != rows[j].Attempts {
+			return rows[i].Attempts > rows[j].Attempts
+		}
+		if rows[i].ReceivingHost != rows[j].ReceivingHost {
+			return rows[i].ReceivingHost < rows[j].ReceivingHost
+		}
+
+		return rows[i].Sender < rows[j].Sender
+	})
+
+	window := 0
+	if !start.IsZero() && now.After(start) {
+		window = int(now.Sub(start).Round(time.Second) / time.Second)
+	}
+
+	return &mailwire.Delivery{
+		WindowSeconds:  window,
+		Rows:           rows,
+		RowsCapped:     rowsCapped,
+		MessagesCapped: msgsCapped,
 	}
 }
 

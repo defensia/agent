@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/defensia/agent/internal/csfsotwire"
+	"github.com/defensia/agent/internal/mailwire"
 )
 
 type Client struct {
@@ -324,6 +325,21 @@ type HeartbeatRequest struct {
 	// counters (phase 19 AGG-04), stored by the panel and used to warn once
 	// per hour on rising drops. See EventPipelineStats in pipeline.go.
 	EventPipeline *EventPipelineStats `json:"event_pipeline,omitempty"`
+	// MailDelivery is the outbound mail delivery tally for the interval just
+	// ended: per receiving host and sending address, how much mail each
+	// receiver took and how much it turned away. It is the denominator the
+	// mail_delivery_refused events never had — "8 refused" cannot be read
+	// without it.
+	//
+	// nil (key absent) means this host runs no mail server, or the agent is
+	// too old to report. A block with an empty rows list means the mail
+	// watcher is running and saw no outbound mail, which is a real reading and
+	// must stay distinguishable from the other two: requests_analyzed above is
+	// a bare counter reading 0 on all 80 agents in production precisely
+	// because nothing in the payload can tell those cases apart.
+	//
+	// Deliberately an aggregate and not events — see mailwire.Delivery.
+	MailDelivery *mailwire.Delivery `json:"mail_delivery,omitempty"`
 }
 
 // RuntimeStats reports the agent's own resource usage so we can detect leaks
