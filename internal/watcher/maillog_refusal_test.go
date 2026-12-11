@@ -1,6 +1,7 @@
 package watcher
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -159,7 +160,109 @@ func TestRefusalCapsTheRemoteText(t *testing.T) {
 		long = append(long, 'x')
 	}
 	r := mailRefusal{Host: "h", Code: "451", Said: string(long)}
-	if got := len(r.details(1)["refusal"]); got != mailSaidMaxLen {
+	if got := len(r.details(1, 1, false)["refusal"]); got != mailSaidMaxLen {
 		t.Errorf("refusal length = %d, want %d", got, mailSaidMaxLen)
 	}
+}
+
+// A customer counting refusals by log line reported 4,850 where there were 94
+// distinct messages, and corrected himself before we could. Postfix writes a
+// line per delivery attempt, so the line count is a retry count: the number a
+// human should act on is how many messages were refused. Both are reported,
+// and this proves they differ.
+func TestRefusalSeparatesRetriesFromMessages(t *testing.T) {
+	var mu sync.Mutex
+	var reports []map[string]string
+	read := func() []map[string]string {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return append([]map[string]string(nil), reports...)
+	}
+	w := &MailWatcher{onEvent: func(ip, typ, sev string, d map[string]string) {
+		mu.Lock()
+		reports = append(reports, d)
+		mu.Unlock()
+	}}
+
+	// One message, refused over and over: what a deferral queue actually does.
+	w.processLine(csiRefusalLine)
+	for i := 0; i < 40; i++ {
+		w.processLine(csiRefusalLine)
+	}
+	ageRefusalWindows(w)
+	w.processLine(csiRefusalLine)
+
+	time.Sleep(50 * time.Millisecond)
+	got := read()
+	if len(got) != 2 {
+		t.Fatalf("reports = %d, want 2", len(got))
+	}
+	if got[1]["occurrences"] != "41" {
+		t.Errorf("occurrences = %q, want 41 attempts", got[1]["occurrences"])
+	}
+	if got[1]["messages"] != "1" {
+		t.Errorf("messages = %q, want 1 — 41 attempts at a single queued message", got[1]["messages"])
+	}
+	if _, capped := got[1]["messages_capped"]; capped {
+		t.Error("messages_capped set for a single message")
+	}
+}
+
+// The other half: distinct messages refused the same way must not collapse
+// into one, or the count that matters is the one we lose.
+func TestRefusalCountsDistinctMessages(t *testing.T) {
+	var mu sync.Mutex
+	var reports []map[string]string
+	w := &MailWatcher{onEvent: func(ip, typ, sev string, d map[string]string) {
+		mu.Lock()
+		reports = append(reports, d)
+		mu.Unlock()
+	}}
+
+	// Same host, same code, same wording — three different queue ids.
+	w.processLine(csiRefusalLine)
+	for _, id := range []string{"278E5104CCB", "E9692104CDF", "A1B2C3D4E5F"} {
+		w.processLine(strings.Replace(csiRefusalLine, queueIDOf(t, csiRefusalLine), id, 1))
+	}
+	ageRefusalWindows(w)
+	w.processLine(csiRefusalLine)
+
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	got := append([]map[string]string(nil), reports...)
+	mu.Unlock()
+
+	if len(got) != 2 {
+		t.Fatalf("reports = %d, want 2", len(got))
+	}
+	if got[1]["occurrences"] != "4" {
+		t.Errorf("occurrences = %q, want 4 attempts", got[1]["occurrences"])
+	}
+	// The three injected ids plus the original line's own id.
+	if got[1]["messages"] != "4" {
+		t.Errorf("messages = %q, want 4 distinct queued messages", got[1]["messages"])
+	}
+}
+
+// ageRefusalWindows forces every open dedup window past its deadline, so the
+// next refusal reports the window instead of being suppressed.
+func ageRefusalWindows(w *MailWatcher) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, win := range w.refusals {
+		win.first = time.Now().Add(-2 * mailRefusalDedupWindow)
+	}
+}
+
+// queueIDOf pulls the queue id out of a log line so a test can swap it for
+// another without hard-coding the fixture's own id in two places.
+func queueIDOf(t *testing.T, line string) string {
+	t.Helper()
+	m := mailQueueIDPattern.FindStringSubmatch(line)
+	if m == nil {
+		t.Fatalf("fixture line carries no queue id: %q", line)
+	}
+
+	return m[1]
 }

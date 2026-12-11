@@ -328,12 +328,27 @@ func observeMailRefusal(line string) (mailRefusal, bool) {
 
 // details renders the refusal as the event payload. `said` is capped because
 // it is remote-controlled text that lands in our database.
-func (r mailRefusal) details(occurrences int) map[string]string {
+func (r mailRefusal) details(occurrences, messages int, capped bool) map[string]string {
 	d := map[string]string{
 		"direction":   "outbound",
 		"status":      r.Status,
 		"smtp_code":   r.Code,
 		"occurrences": strconv.Itoa(occurrences),
+	}
+	// `messages` is the number of DISTINCT queued messages behind those
+	// occurrences, and it is the figure a human should reason about. Postfix
+	// writes one log line per delivery attempt, so `occurrences` counts
+	// retries: a customer reading their own log by line count reported 4,850
+	// refusals where there were 94 messages, a 51x overcount, and said so
+	// himself before we could. Reporting only the line count invites exactly
+	// that mistake from the Mail tab.
+	if messages > 0 {
+		d["messages"] = strconv.Itoa(messages)
+		if capped {
+			// We stopped collecting ids at mailRefusalMaxMsgIDs, so the count
+			// is a floor. Say that rather than report it as exact.
+			d["messages_capped"] = "true"
+		}
 	}
 	if r.Host != "" {
 		d["receiving_host"] = r.Host
@@ -391,6 +406,12 @@ const mailRefusalDedupWindow = 10 * time.Minute
 // entries first and, failing that, start the table over: losing dedup for a
 // window is acceptable, leaking memory on a customer's server is not.
 const mailRefusalMaxKeys = 512
+
+// mailRefusalMaxMsgIDs bounds the distinct queue ids remembered per window.
+// A dedup window is ten minutes; a sender producing 256 distinct refused
+// messages in ten minutes has a problem whose size is already established,
+// so beyond this the count becomes a floor and stops costing memory.
+const mailRefusalMaxMsgIDs = 256
 
 // mailReasonKeyMaxLen caps the reason inside the dedup key.
 const mailReasonKeyMaxLen = 80
@@ -460,6 +481,38 @@ type MailWatcher struct {
 type refusalWindow struct {
 	first time.Time
 	count int
+	// msgs holds the distinct Postfix queue ids seen in this window, so a
+	// retry storm of one message is distinguishable from a storm of many.
+	// Bounded by mailRefusalMaxMsgIDs; capped records that it filled up.
+	msgs   map[string]struct{}
+	capped bool
+}
+
+// note records one more suppressed attempt, and which message it belonged to.
+func (w *refusalWindow) note(queueID string) {
+	w.count++
+	w.noteMessage(queueID)
+}
+
+// noteMessage remembers a message without counting an attempt. The refusal
+// that OPENS a window is reported immediately as occurrences 1, so counting it
+// here too would double it — but its queue id still belongs to the window.
+func (w *refusalWindow) noteMessage(queueID string) {
+	if queueID == "" {
+		return
+	}
+	if w.msgs == nil {
+		w.msgs = map[string]struct{}{}
+	}
+	if _, dup := w.msgs[queueID]; dup {
+		return
+	}
+	if len(w.msgs) >= mailRefusalMaxMsgIDs {
+		w.capped = true
+
+		return
+	}
+	w.msgs[queueID] = struct{}{}
 }
 
 // detectMailLogPath returns the mail log path, checking env first, then auto-detecting.
@@ -763,9 +816,11 @@ func (w *MailWatcher) recordRefusal(r mailRefusal) {
 	now := time.Now()
 	key := r.Host + "|" + r.Code + "|" + r.reasonKey()
 
-	// `occurrences` means: refusals of this (host, code) since the last one we
-	// reported, this one included. So a lone refusal after a quiet spell
-	// reports 1, and a retry storm reports the size of the storm.
+	// `occurrences` means: delivery ATTEMPTS of this (host, code) since the
+	// last one we reported, this one included. So a lone refusal after a quiet
+	// spell reports 1, and a retry storm reports the size of the storm.
+	// `messages` means how many distinct messages those attempts were for,
+	// which is the smaller and more useful number.
 	w.mu.Lock()
 	if w.refusals == nil {
 		w.refusals = map[string]*refusalWindow{}
@@ -773,26 +828,28 @@ func (w *MailWatcher) recordRefusal(r mailRefusal) {
 	w.pruneRefusalsLocked(now)
 	win, seen := w.refusals[key]
 	if !seen {
-		w.refusals[key] = &refusalWindow{first: now, count: 0}
+		win = &refusalWindow{first: now}
+		win.noteMessage(r.QueueID)
+		w.refusals[key] = win
 		w.mu.Unlock()
-		go w.onEvent("", "mail_delivery_refused", "info", r.details(1))
+		go w.onEvent("", "mail_delivery_refused", "info", r.details(1, 1, false))
 
 		return
 	}
 
-	win.count++
+	win.note(r.QueueID)
 	if now.Sub(win.first) <= mailRefusalDedupWindow {
 		w.mu.Unlock()
 
 		return
 	}
-	occurrences := win.count
-	win.first, win.count = now, 0
+	occurrences, messages, capped := win.count, len(win.msgs), win.capped
+	win.first, win.count, win.msgs, win.capped = now, 0, nil, false
 	w.mu.Unlock()
 
 	// severity info: this is a reputation reading, not an attack on this box,
 	// and it must not trip an alert rule written for critical events.
-	go w.onEvent("", "mail_delivery_refused", "info", r.details(occurrences))
+	go w.onEvent("", "mail_delivery_refused", "info", r.details(occurrences, messages, capped))
 }
 
 // pruneRefusalsLocked keeps the dedup table under mailRefusalMaxKeys. Expired
