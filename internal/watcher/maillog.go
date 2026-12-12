@@ -506,7 +506,9 @@ var (
 	// INBOUND mail arriving, not us sending. On any server that also receives
 	// mail they are most of the status=sent lines in the file, so counting
 	// them would bury the outbound rate under inbound volume. A unix socket
-	// path in the brackets is rejected by ParseIP, which is the check.
+	// path in the brackets is rejected by ParseIP, which was the whole check
+	// until a loopback address walked straight through it — see
+	// reachesTheInternet below.
 	//
 	// relay=none (a DNS failure, a connection that never opened) is skipped
 	// for the opposite reason: there is no receiver to attribute it to.
@@ -564,7 +566,11 @@ func observeMailDelivery(line string) (mailDelivery, bool) {
 	}
 
 	m := mailTallyRelayPattern.FindStringSubmatch(line)
-	if m == nil || net.ParseIP(m[2]) == nil {
+	if m == nil {
+		return mailDelivery{}, false
+	}
+	ip := net.ParseIP(m[2])
+	if ip == nil || !reachesTheInternet(ip) {
 		return mailDelivery{}, false
 	}
 
@@ -764,6 +770,29 @@ func (w *refusalWindow) noteMessage(queueID string) {
 		return
 	}
 	w.msgs[queueID] = struct{}{}
+}
+
+// reachesTheInternet reports whether a relay address can be a receiver out on
+// the internet, which is the question the outbound tally is actually asking.
+//
+// Postfix writes relay=local, relay=virtual and relay=host[/var/run/.../lmtp]
+// for mail being dropped in a mailbox here, and all three are rejected because
+// a unix socket path does not parse as an IP. A LOOPBACK address does parse,
+// and it walked through: the first two rows this tally ever produced in
+// production were both 127.0.0.1 — one from root@ and one a newsletter bounce
+// — a local filter chain (amavis, rspamd, Dovecot LMTP over TCP) handling mail
+// that ARRIVED here. Counted as outbound, it inflates the delivery rate with
+// inbound volume, which is precisely what excluding local delivery was for.
+//
+// Private addresses are deliberately NOT excluded. An estate relaying through
+// an internal smarthost on 10.0.0.0/8 genuinely is sending mail, just via a
+// hop of its own, and dropping those would throw away real outbound volume.
+func reachesTheInternet(ip net.IP) bool {
+	return !ip.IsLoopback() &&
+		!ip.IsLinkLocalUnicast() &&
+		!ip.IsLinkLocalMulticast() &&
+		!ip.IsUnspecified() &&
+		!ip.IsMulticast()
 }
 
 // detectMailLogPath returns the mail log path, checking env first, then auto-detecting.
