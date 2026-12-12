@@ -340,6 +340,25 @@ type HeartbeatRequest struct {
 	//
 	// Deliberately an aggregate and not events — see mailwire.Delivery.
 	MailDelivery *mailwire.Delivery `json:"mail_delivery,omitempty"`
+	// MailSenders is the set of addresses this host can send mail from, each
+	// with the evidence for it: a candidate read off the host's interfaces, or
+	// a sender confirmed by Postfix's own resolved configuration.
+	//
+	// It is what lets the mail reputation card stop assuming the agent's own
+	// heartbeat source address is the address that sends mail. On a host
+	// sending per client domain it often is not, and a clean card on the wrong
+	// address is worse than no card.
+	//
+	// nil (key absent) means this host runs no mail service and Postfix
+	// confirms no sender, or the discovery has not answered yet, or the agent
+	// is too old to report. A block whose addresses list is empty means we
+	// asked a mail host and it has no usable sending address — a real reading,
+	// and one that must stay distinguishable from the three above for the
+	// reason requests_analyzed's 0 cannot be.
+	//
+	// Cached in the agent and refreshed on a long interval, not re-derived per
+	// heartbeat: see mailwire.Senders and mail_senders.go.
+	MailSenders *mailwire.Senders `json:"mail_senders,omitempty"`
 }
 
 // RuntimeStats reports the agent's own resource usage so we can detect leaks
