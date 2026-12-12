@@ -471,3 +471,33 @@ func TestDeliveryMessageTableIsBounded(t *testing.T) {
 		t.Errorf("attempts = %d, want %d", got.Rows[0].Attempts, want)
 	}
 }
+
+// The first two rows this tally ever produced in production were both
+// 127.0.0.1 — one from root@, one a newsletter bounce — a local filter chain
+// handling mail that ARRIVED here. relay=local, relay=virtual and a unix
+// socket path were already excluded because they do not parse as an IP; a
+// loopback address does, and walked through.
+func TestLoopbackDeliveryIsNotOutbound(t *testing.T) {
+	cases := map[string]struct {
+		relay string
+		want  bool
+	}{
+		"loopback v4":        {"localhost[127.0.0.1]:10024", false},
+		"loopback v6":        {"localhost[::1]:10024", false},
+		"link-local":         {"odd[169.254.1.1]:25", false},
+		"unspecified":        {"nowhere[0.0.0.0]:25", false},
+		"a real receiver":    {"mx.recv.example[203.0.113.9]:25", true},
+		"private smarthost":  {"smart.internal[10.0.0.25]:25", true},
+		"private v6 relay":   {"smart.internal[fd00::25]:25", true},
+		"unix socket (lmtp)": {"host[/var/run/dovecot/lmtp]", false},
+	}
+
+	for name, c := range cases {
+		line := `2026-12-12T09:00:00.000000+00:00 mail postfix/smtp[1]: ABCDEF123456: ` +
+			`to=<x@remote.example>, relay=` + c.relay + `, delay=0.1, dsn=2.0.0, status=sent (ok)`
+		_, ok := observeMailDelivery(line)
+		if ok != c.want {
+			t.Errorf("%s: counted=%v, want %v", name, ok, c.want)
+		}
+	}
+}
