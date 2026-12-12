@@ -537,8 +537,14 @@ func runAgent() {
 	}
 
 	// Start mail log watcher (if Postfix/Dovecot detected)
+	//
+	// Hoisted into a variable because the heartbeat needs the same answer: it
+	// gates the mail_senders block's candidates-only case (mail_senders.go),
+	// and HasMailService() runs `systemctl is-active` twice, which is not
+	// something to repeat once a minute.
+	hasMailService := watcher.HasMailService()
 	var mailW *watcher.MailWatcher
-	if watcher.HasMailService() {
+	if hasMailService {
 		mailW = watcher.NewMailWatcher(func(ip, reason string, count int) {
 			log.Printf("[mailwatcher] banning %s: %s (count=%d)", ip, reason, count)
 			if err := banMgr.Ban(ip, reason); err != nil {
@@ -1063,6 +1069,11 @@ func runAgent() {
 				// into it would throw them away on any failed update check.
 				// Nil watcher (no mail server here) sends no block.
 				MailDelivery: mailW.FlushDelivery(),
+				// Which addresses this host sends that mail FROM, with the
+				// evidence for each. Cached and refreshed in the background
+				// (mail_senders.go): this call never runs postconf on the
+				// heartbeat goroutine, and never waits for one.
+				MailSenders: mailSendersHeartbeatBlock(hasMailService),
 				Metrics: &api.SystemMetrics{
 					CPUPercent:    sysMetrics.CPUPercent,
 					MemoryTotal:   sysMetrics.MemoryTotal,

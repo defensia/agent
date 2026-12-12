@@ -1,8 +1,13 @@
-// Package mailwire defines the JSON wire types shared between the agent's
-// internal/watcher package (which tails the mail log and tallies outbound
-// deliveries) and internal/api (which marshals the heartbeat payload). It is
-// a leaf package (stdlib only) so neither of those two needs to import the
-// other — the same reason internal/csfsotwire exists.
+// Package mailwire defines the JSON wire types for the heartbeat's mail
+// blocks, shared between the packages that produce them — internal/watcher,
+// which tails the mail log and tallies outbound deliveries, and the sending-
+// address discovery in internal/mailsender — and internal/api, which marshals
+// the heartbeat payload. It is a leaf package (stdlib only) so no producer and
+// internal/api ever have to import each other, the same reason
+// internal/csfsotwire exists.
+//
+// Delivery, below, is the per-interval delivery tally. Senders, in senders.go,
+// is the set of addresses the host sends that mail from.
 package mailwire
 
 import "encoding/json"
