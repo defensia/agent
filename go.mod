@@ -7,7 +7,7 @@ require (
 	github.com/oschwald/maxminddb-golang v1.13.1
 	golang.org/x/net v0.62.0
 	golang.org/x/sys v0.49.0
-	google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af
+	google.golang.org/protobuf v1.37.0-rc.1
 	k8s.io/api v0.36.8
 	k8s.io/apimachinery v0.36.8
 	k8s.io/client-go v0.36.8
