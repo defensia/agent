@@ -299,3 +299,52 @@ func writeBaseline(t *testing.T, path string, bl Baseline) {
 		t.Fatal(err)
 	}
 }
+
+// Between the stat that proves a watched path is a regular file and the open
+// that reads it there is a window, and a path swapped for a symlink inside it is
+// refused by the open rather than followed. The question is what the operator
+// then sees, and the answer must not be "nothing": a path that is no longer a
+// regular file drops out of the snapshot, and a path in the baseline that is
+// absent from the snapshot is reported as deleted.
+//
+// The timing itself cannot be forced in a test. What is tested here is the code
+// path the race lands in — a watched path that no longer reads as a regular
+// file — which is the same one either way.
+func TestAWatchedFileSwappedForASymlinkIsReportedNotSwallowed(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reads outside the process root are Linux-only")
+	}
+
+	node := t.TempDir()
+	watched := filepath.Join(node, "etc", "crontab") // in systemPaths
+	writeFile(t, watched, "0 3 * * * root /usr/local/bin/backup\n")
+
+	var seen []Change
+	m := newForRoot(t, node)
+	m.onChange = func(c Change) { seen = append(seen, c) }
+
+	m.createBaseline()
+	if _, ok := m.baseline.Files["/etc/crontab"]; !ok {
+		t.Fatalf("want /etc/crontab in the baseline, got %v", keysOf(m.baseline.Files))
+	}
+
+	// The swap: same path, no longer a regular file.
+	if err := os.Remove(watched); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/shadow", watched); err != nil {
+		t.Fatal(err)
+	}
+
+	m.check()
+
+	if len(seen) != 1 {
+		t.Fatalf("want exactly one change reported, got %d: %+v", len(seen), seen)
+	}
+	if seen[0].Path != "/etc/crontab" || seen[0].ChangeType != "deleted" {
+		t.Errorf("got %s on %s, want a deleted on /etc/crontab", seen[0].ChangeType, seen[0].Path)
+	}
+	if seen[0].Severity == "" {
+		t.Error("the change was reported without a severity")
+	}
+}
