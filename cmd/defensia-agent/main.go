@@ -58,6 +58,30 @@ var fimMonitor *fim.Monitor
 // majority of servers.
 var banDurationSecs atomic.Int64
 
+// actorFields returns the process behind a recent write to a path, rendered as
+// event details, or nothing at all.
+//
+// Nothing at all is the important half. A write whose author we could not
+// establish — the writer exited before /proc could be read, the host has no
+// fanotify, the change came from a subsystem that does not watch writes — must
+// reach the panel with these keys ABSENT. An actor_pid of 0 or an actor_user
+// of root would read as an answer, and the panel has no way to tell a guess
+// from a reading.
+func actorFields(path string) map[string]string {
+	if malwareFanotify == nil {
+		return nil
+	}
+	return malwareFanotify.Actor(path).Fields()
+}
+
+// addActor merges attribution into an event's details, adding no keys when
+// there is no attribution to add.
+func addActor(details, actor map[string]string) {
+	for k, v := range actor {
+		details[k] = v
+	}
+}
+
 // banExpiry returns the expiry to report for a ban, or nil to let the backend
 // decide it.
 //
@@ -682,21 +706,24 @@ func runAgent() {
 		if len(findings) == 0 {
 			return
 		}
+		actor := actorFields(path)
 		for _, f := range findings {
 			sev := f.Severity
 			if sev == "medium" || sev == "" {
 				sev = "warning"
 			}
+			details := map[string]string{
+				"file_path":    f.FilePath,
+				"signature_id": f.SignatureID,
+				"name":         f.Name,
+				"type":         f.Type,
+				"domain":       f.Domain,
+			}
+			addActor(details, actor)
 			apiClient.QueueEvent(api.EventRequest{
-				Type:     "malware_realtime",
-				Severity: sev,
-				Details: map[string]string{
-					"file_path":    f.FilePath,
-					"signature_id": f.SignatureID,
-					"name":         f.Name,
-					"type":         f.Type,
-					"domain":       f.Domain,
-				},
+				Type:       "malware_realtime",
+				Severity:   sev,
+				Details:    details,
 				OccurredAt: time.Now().UTC().Format(time.RFC3339),
 			})
 		}
@@ -705,33 +732,41 @@ func runAgent() {
 
 	// Fanotify block callback: fires when a malicious file is blocked
 	rtOnBlock := func(path, domain string, findings []malware.Finding) {
+		// Read the writer before quarantining: moving the file does not change
+		// who wrote it, but the lookup is keyed by path and quarantine is the
+		// kind of operation that invites a later refactor to rewrite it.
+		actor := actorFields(path)
 		for _, f := range findings {
+			details := map[string]string{
+				"file_path":    f.FilePath,
+				"signature_id": f.SignatureID,
+				"name":         f.Name,
+				"type":         f.Type,
+				"domain":       f.Domain,
+				"action":       "blocked",
+			}
+			addActor(details, actor)
 			apiClient.QueueEvent(api.EventRequest{
-				Type:     "malware_blocked",
-				Severity: "critical",
-				Details: map[string]string{
-					"file_path":    f.FilePath,
-					"signature_id": f.SignatureID,
-					"name":         f.Name,
-					"type":         f.Type,
-					"domain":       f.Domain,
-					"action":       "blocked",
-				},
+				Type:       "malware_blocked",
+				Severity:   "critical",
+				Details:    details,
 				OccurredAt: time.Now().UTC().Format(time.RFC3339),
 			})
 		}
 		// Auto-quarantine
 		if qPath, err := malware.QuarantineFile(path); err == nil {
 			log.Printf("[fanotify] quarantined %s → %s", path, qPath)
+			details := map[string]string{
+				"file_path":       path,
+				"quarantine_path": qPath,
+				"domain":          domain,
+				"name":            findings[0].Name,
+			}
+			addActor(details, actor)
 			apiClient.QueueEvent(api.EventRequest{
-				Type:     "malware_quarantined",
-				Severity: "critical",
-				Details: map[string]string{
-					"file_path":       path,
-					"quarantine_path": qPath,
-					"domain":          domain,
-					"name":            findings[0].Name,
-				},
+				Type:       "malware_quarantined",
+				Severity:   "critical",
+				Details:    details,
 				OccurredAt: time.Now().UTC().Format(time.RFC3339),
 			})
 		} else {
@@ -771,6 +806,11 @@ func runAgent() {
 		if change.Domain != "" {
 			details["domain"] = change.Domain
 		}
+		// "Which user or process originated this change?" was the question
+		// behind all of this. The integrity monitor has the before and after
+		// but finds out on its next pass; fanotify saw the write happen and
+		// knows the pid. This is where the two halves meet.
+		addActor(details, actorFields(change.Path))
 		apiClient.QueueEvent(api.EventRequest{
 			Type:       "integrity_change",
 			Severity:   change.Severity,
