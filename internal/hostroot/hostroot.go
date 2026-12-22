@@ -29,6 +29,8 @@
 // It failed visibly there only because the host happened not to have that path.
 package hostroot
 
+import "os"
+
 // selfRoot is where this process's own filesystem root lives, and hostPid1Root
 // is where PID 1's does. Both are variables rather than constants so tests can
 // point them at fixtures.
@@ -118,4 +120,51 @@ func ReadFileIn(root, rel string) ([]byte, bool) {
 // used to be indistinguishable from a small one.
 func ReadFile(rel string) ([]byte, bool) {
 	return readWithin(Root(), rel)
+}
+
+// StatIn stats a path relative to an arbitrary root without following a final
+// symlink, so a link is reported as a link rather than as whatever it points at.
+//
+// Exists for callers that need a file's metadata and not only its bytes — file
+// integrity monitoring compares mode, owner and size, and has to be able to tell
+// a regular file from a symlink or a device before it opens anything.
+func StatIn(root, rel string) (os.FileInfo, bool) {
+	if root == "" {
+		return nil, false
+	}
+
+	return statWithin(root, rel)
+}
+
+// OpenIn opens a path relative to an arbitrary root for reading, with the same
+// confinement as ReadFileIn.
+//
+// Exists because some reads must be streamed rather than slurped: hashing a file
+// needs its contents but never needs them all in memory at once, and the files a
+// FIM watches have no useful size bound of their own.
+//
+// A final component that is a symlink is refused rather than followed, matching
+// StatIn: a caller that stat'ed a regular file and then opened it should not be
+// reading somewhere else because the name was swapped in between.
+//
+// The caller closes the file.
+func OpenIn(root, rel string) (*os.File, bool) {
+	if root == "" {
+		return nil, false
+	}
+
+	return openWithin(root, rel)
+}
+
+// ReadDirIn lists a directory relative to an arbitrary root, with the same
+// confinement as ReadFileIn.
+//
+// Entries come back sorted by name, like os.ReadDir, so a caller that was using
+// os.ReadDir sees the same order.
+func ReadDirIn(root, rel string) ([]os.DirEntry, bool) {
+	if root == "" {
+		return nil, false
+	}
+
+	return readDirWithin(root, rel)
 }
