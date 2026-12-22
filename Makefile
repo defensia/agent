@@ -4,7 +4,7 @@ CMD_PATH   = ./cmd/defensia-agent
 VERSION    = 0.1.0
 LDFLAGS    = -ldflags "-s -w -X main.version=$(VERSION)"
 
-.PHONY: all build build-linux tidy test clean lab-build lab-up lab-down lab-reset lab-verify lab-test lab-attack lab-load
+.PHONY: all build build-linux build-helper tidy test clean lab-build lab-up lab-down lab-reset lab-verify lab-test lab-attack lab-load
 
 # LAB_VMS: VM name(s) for the lab-* targets; empty = all 8 fixed lab VMs
 # (lab/matrix.sh). LAB_DOWN_ARGS: extra flags for lab-down (--all also
@@ -37,6 +37,20 @@ build-linux:
 build-linux-arm:
 	GOOS=linux GOARCH=arm64 go build $(LDFLAGS) \
 		-o $(BUILD_DIR)/$(BINARY)-linux-arm64 $(CMD_PATH)
+
+## build-helper: cross-compile the fanotify helper for Linux (amd64 + arm64)
+#
+# The helper is a second binary: the agent fetches it at runtime from
+# /downloads/fanotify-helper-linux-<arch> and only when the file is absent, so
+# a host that already has one keeps it across every agent update. Nothing in
+# this repo built it before, which is why the published copy predates the
+# protocol it now has to speak — rebuild and republish BOTH arches whenever
+# internal/fanwire changes.
+build-helper:
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build $(LDFLAGS) \
+		-o $(BUILD_DIR)/fanotify-helper-linux-amd64 ./internal/malware/fanotify_helper
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build $(LDFLAGS) \
+		-o $(BUILD_DIR)/fanotify-helper-linux-arm64 ./internal/malware/fanotify_helper
 
 ## tidy: download deps and tidy go.mod
 tidy:
